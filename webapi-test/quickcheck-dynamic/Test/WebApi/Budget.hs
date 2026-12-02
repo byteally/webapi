@@ -16,6 +16,7 @@ module Test.WebApi.Budget
   , noBudget
   , withCaseBudget
   , moveBegins
+  , unbudgeted
   ) where
 
 import           Control.Concurrent (ThreadId, myThreadId)
@@ -79,3 +80,19 @@ moveBegins = do
         next = maybe left (min left) perMove
     setAllocationCounter next
     atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = next} m, ()))
+
+-- | An action that is not the case's work, on the thread that plays it
+-- (zenbridge #2721: the wait before a move, "Test.WebApi.Trace".'withBeforeMove'):
+-- what it allocates is counted against no budget. The limit is lifted
+-- while it runs and the counter is put back as it was, however it ends.
+-- A thread playing no budgeted case: the action as it is.
+unbudgeted :: IO a -> IO a
+unbudgeted act = do
+  tid <- myThreadId
+  armed <- M.member tid <$> readIORef armedThreads
+  if not armed
+    then act
+    else do
+      was <- getAllocationCounter
+      disableAllocationLimit
+      act `finally` (setAllocationCounter was >> enableAllocationLimit)

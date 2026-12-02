@@ -1,5 +1,52 @@
 # Revision history for webapi-test
 
+## 0.8.0.0 -- 2026-12-02 (zenbridge #2721: a call before each move; #2918: a track names its things)
+
+Three additions for a case played one move at a time, none of which names
+a host's own ideas. A run that uses none of them plays as it did. Two are
+breaking for a consumer that writes the constructors: `CheckRecord` and
+`Judge` each gain fields.
+
+* **A recorder may wait before each of a scenario's moves**
+  (`withBeforeMove :: (MoveAhead -> IO ()) -> Recorder -> Recorder`): the
+  move plays when the call returns.
+  * It is called for every move of every play, a regression case replayed,
+    a generated case and a narrowing try alike. `MoveAhead` carries the
+    play (`phase`), the move's `name` and where it was written (`info`).
+  * It is called on the thread that plays the case, before the move's
+    begin step is performed and with asynchronous exceptions as the case
+    has them, so it may block for as long as it likes. Every step before
+    the move is final by then: a recorder with a sink has handed it over,
+    and nothing of the move has been.
+  * It answers nothing. A caller that wants the play to stop there cuts
+    the run: a blocked call is interrupted as a move's settle is, and
+    `closeCut` closes the case at the last step of the move before.
+  * What it allocates is charged to no budget (`Budget.unbudgeted`, new:
+    the limit lifted while an action runs, the counter put back after).
+    A person's wait is not the case's work.
+  * The state model's `perform` makes the call (`moveAhead`), as a move's
+    begin step starts. A recorder without one costs a `Maybe` per move.
+* **A check's record says what a comparison compared.** `CheckRecord`
+  gains `expected` and `observed` (breaking: new fields; `"expected"` and
+  `"observed"` in its JSON, null when absent). A stage check fills them
+  with the stage the thing was predicted at and the stage it was observed
+  at, whether or not they agree: until now both were only in `why`'s
+  text, and only when they differed. Neither is given when the stage
+  could not be read, nor on a check that compares nothing.
+* **A track names its things** (zenbridge #2918). `Judge` gains `nameOf`
+  (breaking: a new field), a `NameOf` by track: a name a person knows the
+  thing by, read off the thing once its values are known. `CheckRecord`
+  gains `name` (`"name"` in its JSON): every check about a thing carries
+  it beside `subject`, which stays the engine's own name (`orders #1`),
+  the same through a case. A track with no `NameOf`, or a name that
+  cannot be worked out, leaves it out.
+* `plainCheck name result` builds the record of a check about no thing
+  that compares nothing, so a field added later breaks no caller.
+* The `moves` suite gains two sections, 17 checks: the call before a move
+  (once per move in each kind of play, the sink's state at each call, a
+  call that never returns cut from outside, the budget) and the record's
+  new fields.
+
 ## 0.7.0.0 -- 2026-11-19 (zenbridge #2715: what a move's host is told, and what it may say)
 
 Four things a scenario's host could not do, none of which names a host's

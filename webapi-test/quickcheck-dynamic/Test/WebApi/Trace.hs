@@ -28,6 +28,10 @@
 -- #2741, 'newRecorderTo'): each step once it is final ('StepEnded') and
 -- each case as it closes ('CaseEnded'), so a run can be followed while it
 -- plays instead of read at its end.
+--
+-- A recorder may also be told to wait before each of a scenario's moves
+-- (zenbridge #2721, 'withBeforeMove'): a call that returns when the move
+-- may play, so a case can be played one move at a time.
 module Test.WebApi.Trace
   ( -- * The records
     StepInfo (..)
@@ -38,6 +42,7 @@ module Test.WebApi.Trace
   , FileRecord (..)
   , AnswerRecord (..)
   , CheckRecord (..)
+  , plainCheck
   , Evidence (..)
   , boundEvidence
   , evidenceLimit
@@ -64,6 +69,10 @@ module Test.WebApi.Trace
   , newRecorder
   , newRecorderFor
   , newRecorderTo
+    -- * Before a move
+  , MoveAhead (..)
+  , withBeforeMove
+  , moveAhead
   , recordedProperty
   , readRunTrace
   , closeCut
@@ -189,9 +198,28 @@ data CheckRecord = CheckRecord
   , held :: Bool
   , why :: Maybe Text
   , subject :: Maybe Text
-    -- ^ the thing a scenario's check was about (@orders #2@)
+    -- ^ the thing a scenario's check was about, by its track and its place
+    -- among the things its case made (@orders #2@): the engine's own name
+    -- for it, the same on every check of the thing in its case
+  , name :: Maybe Text
+    -- ^ the thing as its track names it (zenbridge #2918, @PO 5120@): none
+    -- when its track names nothing, or its name could not be worked out
+  , expected :: Maybe Text
+    -- ^ what a check that compares two values expected (zenbridge #2721):
+    -- a stage check's is the stage the thing was predicted at
+  , observed :: Maybe Text
+    -- ^ and what it found: a stage check's is the stage the thing was
+    -- observed at. Both are given whether or not they agree, and neither
+    -- on a check that compares nothing or whose value could not be read
   }
   deriving (Eq, Show)
+
+-- | A check about no thing, that compares nothing: its name and whether
+-- it held ('Left' says why not).
+plainCheck :: Text -> Either Text () -> CheckRecord
+plainCheck check r = CheckRecord
+  { check, held = either (const False) (const True) r, why = either Just (const Nothing) r
+  , subject = Nothing, name = Nothing, expected = Nothing, observed = Nothing }
 
 -- | Something a host noted about a move (zenbridge #2715): a fact that
 -- explains what happened and changes no outcome. The engine names no
@@ -454,6 +482,16 @@ data TraceEvent
   | CaseEnded Phase CaseClose
   deriving (Eq, Show)
 
+-- | A scenario's move about to be played (zenbridge #2721): the play it is
+-- in, its name, and where it was written. What a recorder's
+-- 'withBeforeMove' is called with.
+data MoveAhead = MoveAhead
+  { phase :: Phase
+  , name :: Text
+  , info :: StepInfo
+  }
+  deriving (Eq, Show)
+
 -- ---------------------------------------------------------------------------
 -- JSON (snake_case, the names the plan runs' per-rule record uses where a
 -- field means the same)
@@ -488,7 +526,9 @@ instance ToJSON AnswerRecord where
     [ "http_status" .= httpStatus, "body" .= body, "value" .= value, "failure" .= failure ]
 
 instance ToJSON CheckRecord where
-  toJSON CheckRecord {..} = object ["check" .= check, "held" .= held, "why" .= why, "subject" .= subject]
+  toJSON CheckRecord {..} = object
+    [ "check" .= check, "held" .= held, "why" .= why, "subject" .= subject
+    , "name" .= name, "expected" .= expected, "observed" .= observed ]
 
 instance ToJSON Evidence where
   toJSON Evidence {..} = object ["kind" .= kind, "what" .= what, "detail" .= detail]
@@ -634,6 +674,8 @@ data Recorder = Recorder
     -- ^ how many of the open case's steps the sink has been handed
   , replaying :: IORef (Maybe Int)
     -- ^ the regression case being replayed ('beginReplay'), its number
+  , beforeMove :: Maybe (MoveAhead -> IO ())
+    -- ^ called before each of a scenario's moves ('withBeforeMove')
   }
 
 data Gathered = Gathered
@@ -701,7 +743,39 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
     }
   pure Recorder
     { current = cur, currentCase = curCase, gathered = g, declared = declaredLabels, origin = (scenarioHash, propertyName)
-    , sink = out, handed = handedRef, replaying = replayingRef }
+    , sink = out, handed = handedRef, replaying = replayingRef, beforeMove = Nothing }
+
+-- | The recorder, with a call made before each of a scenario's moves
+-- (zenbridge #2721): the move plays when the call returns, so a case can
+-- be played one move at a time, each when something outside says so.
+--
+-- * It is called for every move of every play: a regression case
+--   replayed, a generated case and a narrowing try alike ('MoveAhead'
+--   says which).
+-- * It is called on the thread that plays the case, before the move's
+--   begin step is performed, with asynchronous exceptions as the case has
+--   them: it may block for as long as it likes. Every step before the
+--   move is final by then, and a recorder with a sink has handed it over.
+-- * It answers nothing. A caller that wants the play to stop there cuts
+--   the run, and a call that is blocked is interrupted as a move's settle
+--   is ('closeCut' then closes the case at the last step it made).
+-- * What it allocates is not counted against the case's or the move's
+--   allocation budget ("Test.WebApi.Budget"): the wait is not the case's
+--   work.
+--
+-- A recorder without one plays as it did.
+withBeforeMove :: (MoveAhead -> IO ()) -> Recorder -> Recorder
+withBeforeMove f rec = rec {beforeMove = Just f}
+
+-- | A scenario's move is about to be played: the recorder's call before a
+-- move, if it has one, made and waited for. The state model's @perform@
+-- calls it as a move's begin step starts.
+moveAhead :: Recorder -> Text -> StepInfo -> IO ()
+moveAhead rec@Recorder {beforeMove} name info = forM_ beforeMove $ \f -> do
+  -- a step before the move that was never sealed is final now
+  handOver rec
+  phase <- phaseNow rec
+  f MoveAhead {phase, name, info}
 
 -- | The play the recorder is in: the regression case being replayed, else
 -- the narrowing try or the generated case its next close will number.
