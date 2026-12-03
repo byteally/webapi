@@ -68,15 +68,25 @@ data Platform = Platform
     -- ^ every 850 costs its sender a lot of allocation
   , atSettle :: IO ()
     -- ^ run as a move's settle step begins
+  , spreads :: Bool
+    -- ^ a second fault, which the first one sets off: once a replacement
+    -- has gone unacknowledged, every new order is answered with a stray 999
+  , twice :: IORef Bool
+    -- ^ the second fault is on
   }
 
 -- | An 850 arrives; the platform acknowledges it, except a replacement
 -- when it is buggy.
 receive :: Platform -> Text -> Text -> IO ()
-receive Platform {docs, buggy} p purp = do
+receive Platform {docs, buggy, spreads, twice} p purp = do
+  stray <- readIORef twice
   modifyIORef' docs (++ [Doc {kind = "850", po = p, purpose = purp}])
   unless (buggy && purp == "05") $
     modifyIORef' docs (++ [Doc {kind = "855", po = p, purpose = purp}])
+  -- the second fault: a new order also answered with a 999 nobody asked for (its stage and its counts read as they should)
+  when (stray && purp == "00") $
+    modifyIORef' docs (++ [Doc {kind = "999", po = p, purpose = purp}])
+  when (buggy && spreads && purp == "05") (writeIORef twice True)
 
 -- | An original 850: the PO is the sender's fresh value, made unique here
 -- (two cases may draw their tokens in the same millisecond).
@@ -135,7 +145,11 @@ judge = Judge
             let ours = Set.fromList [ x | t <- predictedThings p, Right x <- [poOf lkp t] ]
                 moved = sum [ length movesOn | Thing {movesOn} <- predictedThings p ]
                 seen = length [ () | Doc {kind = "850", po} <- ds, Set.member po ours ]
-            in if moved == seen then Right () else Left (T.pack (show seen <> " 850s seen, " <> show moved <> " sent")) ) ]
+            in if moved == seen then Right () else Left (T.pack (show seen <> " 850s seen, " <> show moved <> " sent")) )
+      , ( "no stray 999", PredictionCheck $ \lkp p ds ->
+            let ours = Set.fromList [ x | t <- predictedThings p, Right x <- [poOf lkp t] ]
+                strays = length [ () | Doc {kind = "999", po} <- ds, Set.member po ours ]
+            in if strays == 0 then Right () else Left (T.pack (show strays <> " 999s for the case's orders")) ) ]
   }
 
 info :: Text -> StepInfo
@@ -196,7 +210,8 @@ newPlatform :: Bool -> Bool -> IO Platform
 newPlatform b s = do
   r <- newIORef []
   c <- newIORef 0
-  pure Platform {docs = r, orderCount = c, buggy = b, settles = s, stallAt = Nothing, heavy = False, atSettle = pure ()}
+  t <- newIORef False
+  pure Platform {docs = r, orderCount = c, buggy = b, settles = s, stallAt = Nothing, heavy = False, atSettle = pure (), spreads = False, twice = t}
 
 -- | The scenario run, traced: QuickCheck's result and the run's trace.
 run :: Platform -> Double -> Int -> IO (QC.Result, RunTrace)
@@ -237,6 +252,7 @@ main = do
   results <- sequence
     [ soundPlatform
     , buggyPlatform
+    , otherFault
     , unsettledPlatform
     , cutRun
     , budgetRuns
@@ -271,7 +287,7 @@ buggyPlatform :: IO [Bool]
 buggyPlatform = do
   putStrLn "a platform that does not acknowledge a replacement:"
   pf <- newPlatform True True
-  (res, RunTrace {narrowed}) <- run pf 1 30
+  (res, RunTrace {narrowed, otherFailure = other}) <- run pf 1 30
   case narrowed of
     Nothing -> sequence [check "the property fails, with a narrowed case" False]
     Just CaseTrace {steps, replayable} -> do
@@ -284,6 +300,7 @@ buggyPlatform = do
       fixed <- replay sound (maybe [] pure replayable)
       sequence
         [ check "the property fails" (not (QC.isSuccess res))
+        , check "one fault alone: no try fails differently, and there is no other failure" (other == Nothing)
         , check ("the narrowed case is two whole moves: " <> show ms) (ms == ["send850", "replace850"])
         , check ("every step is in a move: " <> show outside) (null outside)
         , check ("it fails at replace850's settle step: " <> show [ operation | StepRecord {operation} <- failing ]) (map (\StepRecord {kind, operation} -> (kind, operation)) failing == [(KindSettle, "replace850")])
@@ -291,6 +308,42 @@ buggyPlatform = do
         , check "the narrowed case replays to the same failure" (map (\ReplayRecord {replayOutcome, replayAt} -> (replayOutcome, replayAt)) again == [(ReplayFailed, Just (length steps))])
         , check "and passes once the platform is fixed" (map (\ReplayRecord {replayOutcome} -> replayOutcome) fixed == [ReplayPassed])
         ]
+
+-- | zenbridge #2923: narrowing keeps the failure it started from. The
+-- platform does not acknowledge a replacement (the first failure: the
+-- @stage@ check, at replace850); and once that has happened it answers
+-- every new order with a stray 999, so every narrowing try fails at its
+-- first send850 on the check @no stray 999@, which the first failure did
+-- not fail. QuickCheck alone takes the first
+-- such try, and the narrowed case is then a single send850 that fails
+-- another check than the one the run found. Here no such try is taken: the
+-- narrowed case is the first failure's, the tries read failed and not
+-- taken, and the first of them is kept in full as the run's other failure.
+-- Each step of a kept case says what it allocated.
+otherFault :: IO [Bool]
+otherFault = do
+  putStrLn "a narrowing try that fails another check than the first failure:"
+  pf0 <- newPlatform True True
+  let pf = pf0 {spreads = True}
+  (res, RunTrace {firstFailure, narrowed, otherFailure, narrowing}) <- run pf 1 30
+  let failedOf = maybe [] (\CaseTrace {steps} -> [ c | StepRecord {ok = False, checks} <- steps, CheckRecord {check = c, held = False} <- checks ])
+      settlesOf = maybe [] (\CaseTrace {steps} -> [ operation | StepRecord {kind = KindSettle, operation} <- steps ])
+      stepsOf' = maybe [] (\CaseTrace {steps} -> steps)
+      differently = [ t | t@TrySummary {outcome = Failed, taken = False} <- narrowing ]
+      takenTries = [ t | t@TrySummary {taken = True} <- narrowing ]
+      allocations = [ a | StepRecord {allocated = a} <- stepsOf' firstFailure ]
+  sequence
+    [ check "the property fails" (not (QC.isSuccess res))
+    , check ("the first failure fails the stage check: " <> show (failedOf firstFailure)) ("stage" `elem` failedOf firstFailure)
+    , check ("there are tries that failed and were not taken: " <> show (length differently) <> " of " <> show (length narrowing)) (not (null differently))
+    , check ("no try that failed another check was taken: " <> show (length takenTries) <> " taken") (null takenTries)
+    , check ("the narrowed case still fails the stage check: " <> show (failedOf narrowed)) ("stage" `elem` failedOf narrowed)
+    , check ("the narrowed case is the first failure's, a replacement among its moves: " <> show (settlesOf narrowed)) ("replace850" `elem` settlesOf narrowed && settlesOf narrowed == settlesOf firstFailure)
+    , check ("the first try that failed differently is kept in full, as the other failure: " <> show (settlesOf otherFailure, failedOf otherFailure))
+        (settlesOf otherFailure == ["send850"] && failedOf otherFailure == ["no stray 999"])
+    , check "the other failure can be replayed: its case is kept" (maybe False (\CaseTrace {replayable} -> replayable /= Nothing) otherFailure)
+    , check ("each step of the first failure says what it allocated: " <> show allocations) (not (null allocations) && all (maybe False (>= 0)) allocations && any (maybe False (> 0)) allocations)
+    ]
 
 unsettledPlatform :: IO [Bool]
 unsettledPlatform = do

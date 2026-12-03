@@ -24,9 +24,9 @@ import Test.QuickCheck.Monadic
 import Test.QuickCheck.Monadic qualified as QC
 import Data.Reflection
 import Data.IORef
-import Test.WebApi.Trace (Recorder, ReplayOutcome (..), ReplayRecord (..), StepRecord (..), beginCaseWith, beginReplay, noteReplay, recordedProperty, stepsFailure, takeSteps)
+import Test.WebApi.Trace (Recorder, ReplayOutcome (..), ReplayRecord (..), StepRecord (..), beginCaseWith, beginReplay, failsDifferently, noteReplay, recordedProperty, stepsFailure, takeSteps)
 import Test.WebApi.Prediction (MoveInconclusive (..))
-import Control.Exception (catch)
+import Control.Exception (SomeAsyncException, SomeException, catch, fromException, throwIO, try)
 import Data.List (find)
 import Test.WebApi.Case (CaseItem, CaseRecord (..))
 import Test.WebApi.Replay (caseItemsOf, forAllDLRecorded, narrowThroughProgram, replayTest, webApiReplayHooks)
@@ -155,7 +155,7 @@ propApiWithCase rec kept webapiRunner s =
   -- so QuickCheck discards it (the trace says it was inconclusive)
   -- each play of the case has a context of its own: the move it is in is
   -- never another play's
-  monadic (\m -> ioProperty (newWebApiSessionsCxt rec >>= \cxt -> webapiRunner (runReaderT m cxt) `catch` inconclusive)) $ do
+  monadic (\m -> ioProperty (newWebApiSessionsCxt rec >>= \cxt -> sameFailure (webapiRunner (runReaderT m cxt)) `catch` inconclusive)) $ do
     mapM_ (\r -> QC.run (liftIO (beginCaseWith r kept))) rec
     -- the host is told a play begins, before its first step
     QC.run (lift caseBegins)
@@ -169,6 +169,24 @@ propApiWithCase rec kept webapiRunner s =
     WebApiGlobalStateModel {appMoveHost = MoveHost {caseBegins}} = reflect (Proxy @s)
     inconclusive MoveInconclusive {move = mv, why} =
       pure (QC.counterexample ("move " ++ T.unpack mv ++ " is inconclusive: " ++ T.unpack why) (QC.property QC.Discard))
+    -- zenbridge #2923: narrowing keeps the failure it started from. QuickCheck takes any smaller case that fails,
+    -- whichever check failed, so a try that fails a check the first failure did not fail would replace it, and the
+    -- narrowed case (and the regression case kept from it) would be for another fault than the one the run found.
+    -- Such a try answers as not failing (a discard, as a move that did not settle answers), whether it failed by
+    -- its property or by an exception of a step; its recorder notes it failed, not taken, and keeps the first
+    -- such in full ("Test.WebApi.Trace".'failsDifferently'). Without a recorder the steps' checks are not kept,
+    -- and narrowing is QuickCheck's own. An asynchronous exception (the case's budget, its thread cancelled) and a
+    -- move that did not settle are left as they are.
+    sameFailure :: IO Property -> IO Property
+    sameFailure play = case rec of
+      Nothing -> play
+      Just r -> try play >>= \case
+        Left e
+          | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+          | Just (_ :: MoveInconclusive) <- fromException e -> throwIO e
+          | otherwise -> failsDifferently r >>= \differs -> if differs then pure notTaken else throwIO (e :: SomeException)
+        Right p -> failsDifferently r >>= \differs -> pure (if differs then notTaken else p)
+    notTaken = QC.counterexample "a narrowing try that failed differently from the first failure: not taken" (QC.property QC.Discard)
 
 -- runWebApiTest :: forall r apps. WebApiGlobalStateModel apps -> (forall (s :: Type). Reifies s (WebApiGlobalStateModel apps) => Proxy s -> r) -> r
 -- runWebApiTest gstate runner = reify gstate (\ps -> runner ps)

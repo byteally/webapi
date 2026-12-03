@@ -1294,7 +1294,7 @@ recordPerformed rec st (MkWebApiAction act) lkp res andThen = do
   stageBefore <- liftIO (stageOfGuarded lkp st)
   let
     engineStep k op i shown = StepRecord
-      { n = 0, kind = k, info = i, operation = op, method = Nothing, expect = Nothing, request = Nothing, inMove = Nothing, inconclusive = Nothing, evidence = []
+      { n = 0, kind = k, info = i, operation = op, method = Nothing, expect = Nothing, request = Nothing, inMove = Nothing, inconclusive = Nothing, evidence = [], allocated = Nothing
       , answer = Just AnswerRecord
           { httpStatus = Nothing
           , body = Nothing
@@ -1314,7 +1314,7 @@ recordPerformed rec st (MkWebApiAction act) lkp res andThen = do
       let (req, meth) = requestRecordOf creq
       pure StepRecord
         { n = 0, kind = KindCall, info = Nothing, operation = T.pack (getOpIdFromRequest creq), method = Just meth
-        , expect = Nothing, request = Just req, inMove = Nothing, inconclusive = Nothing, evidence = []
+        , expect = Nothing, request = Just req, inMove = Nothing, inconclusive = Nothing, evidence = [], allocated = Nothing
         , answer = Just AnswerRecord {httpStatus = H.statusCode . fst <$> raw, body = bodyMay >>= bodyText bodyClip, value = Nothing, failure = either (Just . shownText) (const Nothing) res}
         , checks = [], labels = [], model = Nothing
         , stage = StageRecord {before = stageBefore, after = Nothing}
@@ -1375,6 +1375,7 @@ callRecord lkp creq i expectation res stageBefore = do
     , inMove = Nothing
     , inconclusive = Nothing
     , evidence = []
+    , allocated = Nothing
     , answer = Just AnswerRecord
         { httpStatus = (H.statusCode . fst <$> raw) <|> either errorStatus (const Nothing) res
         , body = bodyMay >>= bodyText bodyClip

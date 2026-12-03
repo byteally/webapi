@@ -1,5 +1,40 @@
 # Revision history for webapi-test
 
+## 0.7.1.0 -- 2026-12-03 (zenbridge #2923: narrowing keeps the failure it started from; a step says what it allocated)
+
+Two additions to a run's trace. A `StepRecord` and a `RunTrace` gain a field
+each, so code that builds either with its constructor names the new field
+(`allocated = Nothing`, `otherFailure = Nothing`); code that reads them is
+untouched.
+
+* **A narrowing try counts as failing only when it fails a check the first
+  failure failed.** QuickCheck takes any smaller case that fails, whichever
+  check failed. A try that failed another check then replaced the first
+  failure, and the narrowed case, and the regression case kept from it,
+  were for another fault than the one the run found.
+  * What a case failed is the checks that did not hold on its failing
+    steps, by name; a step that failed on its own call, with no check, is
+    known by its operation (`checksFailed`). The move is not part of it: a
+    check tied to a stage is judged after every move while its thing rests
+    there, so the move it fails after is whichever came next.
+  * A try that fails differently answers QuickCheck as not failing (a
+    discard, as a move that did not settle answers), so narrowing goes on
+    from the last try that failed as the first failure did. Its line reads
+    `failed`, `taken: false`.
+  * **The first such try is kept in full**, with its case, as
+    `RunTrace.otherFailure` (`other_failure` in the JSON): a second finding
+    of the run. It is not narrowed.
+  * The limit: two faults that fail the same check still read as one.
+  * Without a recorder the steps' checks are not kept, and narrowing is
+    QuickCheck's own, as before.
+* **A step's record says what the step allocated** (`StepRecord.allocated`,
+  `allocated` in the JSON): the bytes the case's thread allocated from the
+  step before it becoming final to this one becoming final, by GHC's
+  allocation counter, the figure a case's and a move's budget are spent in
+  (`Test.WebApi.Budget`, which exports `allocatedSoFar`). A case cut on its
+  allocation budget now shows where the budget went. None on a step its
+  case's cut left open.
+
 ## 0.7.0.0 -- 2026-11-19 (zenbridge #2715: what a move's host is told, and what it may say)
 
 Four things a scenario's host could not do, none of which names a host's
