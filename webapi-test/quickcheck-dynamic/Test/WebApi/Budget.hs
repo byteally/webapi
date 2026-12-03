@@ -16,6 +16,7 @@ module Test.WebApi.Budget
   , noBudget
   , withCaseBudget
   , moveBegins
+  , allocatedSoFar
   ) where
 
 import           Control.Concurrent (ThreadId, myThreadId)
@@ -44,6 +45,8 @@ data Armed = Armed
   { budget :: AllocBudget
   , caseLeft :: Int64
   , setTo :: Int64
+  , spent :: Int64
+    -- ^ what the thread had allocated when the counter was last set
   }
 
 armedThreads :: IORef (M.Map ThreadId Armed)
@@ -59,7 +62,7 @@ withCaseBudget b@AllocBudget {perCase, perMove} act
       tid <- myThreadId
       let left = maybe maxBound id perCase
       setAllocationCounter left
-      atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = left} m, ()))
+      atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = left, spent = 0} m, ()))
       enableAllocationLimit
       act `finally` do
         disableAllocationLimit
@@ -73,9 +76,24 @@ moveBegins :: IO ()
 moveBegins = do
   tid <- myThreadId
   armed <- M.lookup tid <$> readIORef armedThreads
-  forM_ armed $ \Armed {budget = b@AllocBudget {perMove}, caseLeft, setTo} -> do
+  forM_ armed $ \Armed {budget = b@AllocBudget {perMove}, caseLeft, setTo, spent} -> do
     now <- getAllocationCounter
     let left = caseLeft - (setTo - now)
         next = maybe left (min left) perMove
     setAllocationCounter next
-    atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = next} m, ()))
+    atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = next, spent = spent + (setTo - now)} m, ()))
+
+-- | The bytes this thread has allocated, as a figure that only grows while
+-- a case plays on it (zenbridge #2923): under a budget, what the case had
+-- spent when its counter was last set and what it spent since; on a thread
+-- playing no budgeted case, GHC's own counter, which nothing sets. A
+-- recorder reads it at each step, so a step's record says what the step
+-- allocated. Read it on the thread that plays the case.
+allocatedSoFar :: IO Int64
+allocatedSoFar = do
+  tid <- myThreadId
+  armed <- M.lookup tid <$> readIORef armedThreads
+  now <- getAllocationCounter
+  pure $ case armed of
+    Just Armed {setTo, spent} -> spent + (setTo - now)
+    Nothing -> negate now

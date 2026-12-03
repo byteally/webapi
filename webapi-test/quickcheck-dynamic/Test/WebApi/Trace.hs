@@ -73,6 +73,8 @@ module Test.WebApi.Trace
   , takeSteps
   , noteReplay
   , stepsFailure
+  , checksFailed
+  , failsDifferently
   , pushStep
   , amendStep
   , sealStep
@@ -88,12 +90,13 @@ module Test.WebApi.Trace
 
 import           Control.Applicative ((<|>))
 import           Control.Exception (mask_)
-import           Control.Monad (forM_, unless)
+import           Control.Monad (forM_, unless, when)
 import           Data.Aeson (ToJSON (..), Value (..), encode, object, (.=))
 import qualified Data.Aeson.Key as K
 import qualified Data.ByteString.Lazy as LBS
 import           Data.Foldable (toList)
 import           Data.IORef
+import           Data.Int (Int64)
 import           Data.List (find)
 import qualified Data.Map.Strict as M
 import           Data.Sequence (Seq, (|>))
@@ -103,6 +106,7 @@ import           Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import           Test.QuickCheck (Property)
+import           Test.WebApi.Budget (allocatedSoFar)
 import           Test.WebApi.Case (CaseItem, CaseRecord (..), caseFormat)
 import qualified Test.QuickCheck.Property as P
 
@@ -267,6 +271,13 @@ data StepRecord = StepRecord
   , evidence :: [Evidence]
     -- ^ what the host attached to the move (a settle step's; none on any
     -- other step), as 'boundEvidence' keeps it
+  , allocated :: Maybe Int64
+    -- ^ the bytes the case's thread allocated from the step before this one
+    -- becoming final to this one becoming final (zenbridge #2923): the
+    -- step's own work, its checks and a settle step's waits and reads
+    -- among it. The figure a case's allocation budget is spent in
+    -- ("Test.WebApi.Budget"), so a case cut on its budget says where it
+    -- went. None on a step its case's cut left open
   }
   deriving (Eq, Show)
 
@@ -312,8 +323,10 @@ data CaseSummary = CaseSummary
   }
   deriving (Eq, Show)
 
--- | One narrowing try, in a line: 'taken' when it still failed, so
--- narrowing went on from it.
+-- | One narrowing try, in a line: 'taken' when it still failed as the
+-- first failure did, so narrowing went on from it. A try that failed a
+-- check the first failure did not fail reads 'Failed' and not taken
+-- (zenbridge #2923): it is another fault than the one being narrowed.
 data TrySummary = TrySummary
   { number :: Int
   , played :: Bool
@@ -407,6 +420,10 @@ data RunTrace = RunTrace
   , narrowing :: [TrySummary]
   , firstFailure :: Maybe CaseTrace
   , narrowed :: Maybe CaseTrace
+  , otherFailure :: Maybe CaseTrace
+    -- ^ the first narrowing try that failed differently from the first
+    -- failure (zenbridge #2923), in full and not narrowed: a second finding
+    -- of the run. The narrowed case stays the first failure's
   , labels :: [LabelCount]
   , moves :: [MoveCount]
   , evidence :: [EvidenceCount]
@@ -526,6 +543,7 @@ instance ToJSON StepRecord where
                       Nothing -> if ok then "ok" else "failed" :: Text)
     , "inconclusive" .= inconclusive
     , "evidence" .= evidence
+    , "allocated" .= allocated
     ]
 
 instance ToJSON CaseSummary where
@@ -589,6 +607,7 @@ instance ToJSON RunTrace where
     , "narrowing" .= narrowing
     , "first_failure" .= firstFailure
     , "narrowed" .= narrowed
+    , "other_failure" .= otherFailure
     , "labels" .= labels
     , "moves" .= moves
     , "evidence" .= evidence
@@ -634,6 +653,13 @@ data Recorder = Recorder
     -- ^ how many of the open case's steps the sink has been handed
   , replaying :: IORef (Maybe Int)
     -- ^ the regression case being replayed ('beginReplay'), its number
+  , allocMark :: IORef Int64
+    -- ^ what the case's thread had allocated when the last step became
+    -- final ("Test.WebApi.Budget".'allocatedSoFar')
+  , differing :: IORef Bool
+    -- ^ the narrowing try being played failed differently from the first
+    -- failure ('failsDifferently'), so its property answered a discard:
+    -- its close reads it, once
   }
 
 data Gathered = Gathered
@@ -646,6 +672,7 @@ data Gathered = Gathered
   , firstFailing :: Maybe CaseTrace
   , lastTaken :: Maybe CaseTrace
   , final :: Maybe CaseTrace
+  , otherFailing :: Maybe CaseTrace
   , countedCases :: Int
   , labelCounts :: M.Map Text Int
   , moveCounts :: M.Map Text Int
@@ -682,6 +709,8 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
   curCase <- newIORef Nothing
   handedRef <- newIORef 0
   replayingRef <- newIORef Nothing
+  markRef <- newIORef 0
+  differingRef <- newIORef False
   g <- newIORef Gathered
     { narrowingStarted = False
     , caseCount = 0
@@ -692,6 +721,7 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
     , firstFailing = Nothing
     , lastTaken = Nothing
     , final = Nothing
+    , otherFailing = Nothing
     , countedCases = 0
     , labelCounts = M.empty
     , moveCounts = M.empty
@@ -701,7 +731,7 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
     }
   pure Recorder
     { current = cur, currentCase = curCase, gathered = g, declared = declaredLabels, origin = (scenarioHash, propertyName)
-    , sink = out, handed = handedRef, replaying = replayingRef }
+    , sink = out, handed = handedRef, replaying = replayingRef, allocMark = markRef, differing = differingRef }
 
 -- | The play the recorder is in: the regression case being replayed, else
 -- the narrowing try or the generated case its next close will number.
@@ -715,14 +745,35 @@ phaseNow Recorder {gathered, replaying} = readIORef replaying >>= \case
 -- | The open case's steps the sink has not had yet, handed over in order,
 -- each once (an asynchronous exception cannot fall between a step's
 -- hand-over and its being marked handed over).
+--
+-- The step last pushed is final from here on, so what it allocated is
+-- written on it first ('stampAllocated'): on the thread that plays the
+-- case, which is where this is called from but for a cut case's close.
 handOver :: Recorder -> IO ()
-handOver rec@Recorder {sink, current, handed} = forM_ sink $ \out -> mask_ $ do
+handOver rec = stampAllocated rec >> handOverAsIs rec
+
+-- | 'handOver' on a thread that does not play the case ('closeCut'): no
+-- step is stamped with what another thread allocated.
+handOverAsIs :: Recorder -> IO ()
+handOverAsIs rec@Recorder {sink, current, handed} = forM_ sink $ \out -> mask_ $ do
   s <- readIORef current
   k <- readIORef handed
   unless (Seq.length s <= k) $ do
     ph <- phaseNow rec
     writeIORef handed (Seq.length s)
     mapM_ (out . StepEnded ph) (drop k (toList s))
+
+-- | What the step last pushed allocated, written on it once: what the
+-- thread has allocated since the step before it became final.
+stampAllocated :: Recorder -> IO ()
+stampAllocated Recorder {current, allocMark} = do
+  s <- readIORef current
+  case Seq.viewr s of
+    rest Seq.:> st@StepRecord {allocated = Nothing} -> do
+      soFar <- allocatedSoFar
+      mark <- atomicModifyIORef' allocMark (\m -> (soFar, m))
+      writeIORef current (rest |> (st :: StepRecord) {allocated = Just (max 0 (soFar - mark))})
+    _ -> pure ()
 
 -- | A case closed: its line handed to the sink.
 handClose :: Recorder -> Phase -> CaseClose -> IO ()
@@ -736,7 +787,11 @@ sealStep = handOver
 
 -- | A case starts: whatever an interrupted one left is dropped.
 beginCase :: Recorder -> IO ()
-beginCase Recorder {current, handed} = writeIORef current Seq.empty >> writeIORef handed 0
+beginCase Recorder {current, handed, allocMark, differing} = do
+  writeIORef current Seq.empty
+  writeIORef handed 0
+  writeIORef differing False
+  allocatedSoFar >>= writeIORef allocMark
 
 -- | A regression case's replay starts: the steps played from here on are
 -- its ('Replayed'), until 'noteReplay' says how it fared.
@@ -849,17 +904,20 @@ recordedProperty rec =
     . P.callback (P.PostTest P.NotCounterexample (\_ res -> closeCase rec res))
 
 closeCase :: Recorder -> P.Result -> IO ()
-closeCase rec@Recorder {current, currentCase, gathered, handed, origin = (scenarioHash, propertyName)} res = do
+closeCase rec@Recorder {current, currentCase, gathered, handed, differing, origin = (scenarioHash, propertyName)} res = do
   -- a step whose checks never ran (it failed) is final now
   handOver rec
   phase <- phaseNow rec
   stepList <- toList <$> atomicModifyIORef' current (\s -> (Seq.empty, s))
   writeIORef handed 0
   caseKept <- atomicModifyIORef' currentCase (\c -> (Nothing, c))
+  -- a narrowing try that failed differently answered QuickCheck a discard ('failsDifferently'): it failed
+  differed <- atomicModifyIORef' differing (\d -> (False, d))
   let
     unsettled = find (\StepRecord {inconclusive} -> inconclusive /= Nothing) stepList
     outcome = case (unsettled, P.ok res) of
       (Just _, _) -> Inconclusive
+      _ | differed -> Failed
       (_, Just True) -> Passed
       (_, Just False) -> Failed
       (_, Nothing) -> Discarded
@@ -898,11 +956,15 @@ closeCase rec@Recorder {current, currentCase, gathered, handed, origin = (scenar
                }
       else
         let k = tryCount + 1
-            taken = outcome == Failed
+            -- a try is taken when it fails as the first failure did; one that fails differently is not, and the
+            -- first such is kept in full, as a second finding
+            taken = outcome == Failed && not differed
             line' = TrySummary {number = k, played, moves = moveList, outcome, at, why, taken}
+            traced = Just CaseTrace {from = "try " <> tshow k, steps = stepList, replayable}
         in g { tryCount = k
              , tryLines = tryLines |> line'
-             , lastTaken = if taken then Just CaseTrace {from = "try " <> tshow k, steps = stepList, replayable} else lastTaken
+             , lastTaken = if taken then traced else lastTaken
+             , otherFailing = if differed then otherFailing <|> traced else otherFailing
              }
   -- the labels its line of the trace counts: none for a case that did not count
   handClose rec phase CaseClose {outcome, at, why, moves = moveList, labels = if outcome == Passed || outcome == Failed then held else []}
@@ -925,6 +987,42 @@ stepsFailure stepList = case find (\StepRecord {ok} -> not ok) stepList of
         (w : _) -> Just w
         [] -> answer >>= \AnswerRecord {failure} -> failure
 
+-- | What a case's steps failed, as narrowing tells two failures apart
+-- (zenbridge #2923): the checks that did not hold on its failing steps, by
+-- name; a step that failed on its own call, with no check, by its
+-- operation. The move is not part of it: a check tied to a stage is judged
+-- after every move while its thing rests there, so the move it fails after
+-- is whichever came next, and a check tied to a move names its move
+-- already. A step marked inconclusive failed nothing. None: the steps show
+-- no failure.
+checksFailed :: [StepRecord] -> Set.Set Text
+checksFailed stepList = Set.fromList (concatMap ofStep [ st | st@StepRecord {ok = False, inconclusive = Nothing} <- stepList ])
+  where
+    ofStep StepRecord {checks, operation} = case [ c | CheckRecord {check = c, held = False} <- checks ] of
+      [] -> ["call " <> operation]
+      cs -> cs
+
+-- | Whether the case being played is a narrowing try that fails
+-- differently from the first failure (zenbridge #2923): narrowing has
+-- started, the steps played show a failure, and none of what they failed
+-- is among what the first failure failed. Such a try answers QuickCheck as
+-- not failing — QuickCheck takes any smaller case that fails, whichever
+-- check failed, and the narrowed case would then be for another fault than
+-- the one the run found — and the recorder is told, so the try's close
+-- reads failed and not taken. The limit: two faults that fail the same
+-- check still read as one. Ask it once the case's steps have run and
+-- before its close; it answers False outside narrowing.
+failsDifferently :: Recorder -> IO Bool
+failsDifferently rec@Recorder {current, gathered, differing} = do
+  -- the steps as they stand, the last one's allocation written
+  stampAllocated rec
+  Gathered {narrowingStarted, firstFailing} <- readIORef gathered
+  now <- checksFailed . toList <$> readIORef current
+  let first' = maybe Set.empty (\CaseTrace {steps} -> checksFailed steps) firstFailing
+      differs = narrowingStarted && not (Set.null now) && not (Set.null first') && Set.null (Set.intersection now first')
+  when differs (writeIORef differing True)
+  pure differs
+
 -- | The run was cut while a case was open — a time or allocation limit, or
 -- its thread cancelled — so QuickCheck never closed it ('recordedProperty'
 -- closes a case only when QuickCheck finishes it): the case is closed from
@@ -936,8 +1034,8 @@ stepsFailure stepList = case find (\StepRecord {ok} -> not ok) stepList of
 -- handed the steps the case had made, then its close.
 closeCut :: Recorder -> Text -> IO ()
 closeCut rec@Recorder {current, currentCase, gathered, handed, replaying, origin = (scenarioHash, propertyName)} why = do
-  -- the steps it had made are final now
-  handOver rec
+  -- the steps it had made are final now (this is not the thread that played them: none is stamped here)
+  handOverAsIs rec
   phase <- phaseNow rec
   stepList <- toList <$> atomicModifyIORef' current (\s -> (Seq.empty, s))
   writeIORef handed 0
@@ -1011,6 +1109,7 @@ readRunTrace Recorder {gathered, declared} = do
     , narrowing = toList tryLines
     , firstFailure = firstFailing
     , narrowed = final <|> (if narrowingStarted then lastTaken <|> firstFailing else Nothing)
+    , otherFailure = otherFailing
     , labels = [ LabelCount {label = l, cases = M.findWithDefault 0 l labelCounts, outOf = countedCases} | l <- labelOrder ]
     , moves = [ MoveCount {move = m, timesPlayed = c} | (m, c) <- M.toList moveCounts ]
     , evidence = M.elems evidenceCounts
