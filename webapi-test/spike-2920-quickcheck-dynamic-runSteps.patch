@@ -1,0 +1,12 @@
+diff --git a/quickcheck-dynamic/src/Test/QuickCheck/StateModel.hs b/quickcheck-dynamic/src/Test/QuickCheck/StateModel.hs
+index daccbbc..b18188f 100644
+--- a/quickcheck-dynamic/src/Test/QuickCheck/StateModel.hs
++++ b/quickcheck-dynamic/src/Test/QuickCheck/StateModel.hs
+@@ -32,6 +32,7 @@ module Test.QuickCheck.StateModel (
+   counterexamplePost,
+   stateAfter,
+   runActions,
++  runSteps,
+   lookUpVar,
+   lookUpVarMaybe,
+   viewAtType,

@@ -1,0 +1,20 @@
+-- zenbridge #2920's spike (local only): the engine's packages with a local copy of byteally's quickcheck-dynamic
+-- fork (.spike/quickcheck-dynamic, 7a5b904 plus `runSteps` exported), and no -Werror on the prototype.
+compiler: ghc
+packages:
+  webapi-contract
+  webapi
+  webapi-test
+  webapi-session
+  .spike/quickcheck-dynamic/quickcheck-dynamic
+
+source-repository-package
+  type: git
+  location: https://github.com/byteally/rec
+  tag: 6deffbca324faca6c2c6ded28c38fea8f5edd716
+  subdir: rec
+
+allow-newer: typerep-map:base, typerep-map:ghc-prim
+
+package webapi-test
+  ghc-options: -Wwarn

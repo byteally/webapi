@@ -1,0 +1,45 @@
+question 1, the replay walk one item at a time:
+  ok   tests drawn from the program: 600 of 600, 16379 items, the longest 52
+  ok   the whole walk replays every one of them: 600
+  ok   walked one item at a time, each gives the same test: 600 of 600
+  ok   and so does every prefix of each (a case cut short): 16979 of 16979
+  ok   a case whose first move is gone is refused by both: [(Just "move 1 (orders.partner.send850) changed: it was gone, it is now send850",Just "move 1 (orders.partner.send850) changed: it was gone, it is now send850")]
+questions 2 and 3, a known case played one step at a time:
+  the narrowed failing case, on the buggy platform (11 items, 2 moves):
+  ok     both plays end alike: (ReplayFailed,Just 7)
+  ok     every step's record is the same: 7 steps
+  ok     the pause is called before each move, in order: [1,5]
+  ok     and at each the moves before it have reached the platform (its documents so far): [0,2]
+  the same case, on a sound platform (11 items, 2 moves):
+  ok     both plays end alike: (ReplayPassed,Nothing)
+  ok     every step's record is the same: 7 steps
+  ok     the pause is called before each move, in order: [1,5]
+  ok     and at each the moves before it have reached the platform (its documents so far): [0,2]
+  a long case that passes (52 items, 9 moves):
+  ok     both plays end alike: (ReplayPassed,Nothing)
+  ok     every step's record is the same: 34 steps
+  ok     the pause is called before each move, in order: [1,5,9,12,15,19,23,27,31]
+  ok     and at each the moves before it have reached the platform (its documents so far): [0,2,4,6,8,10,12,14,16]
+  ok   there is a failing case and a long one to play
+a case chosen a move at a time (stage 2's play):
+  ok   at the first pause the program allows a stop and send850, and no replacement (no order to replace): [["stop","stop","begin send850"]]
+  ok   after an order, a replacement too: [[Option {what = "stop", picks = 0},Option {what = "stop", picks = 0},Option {what = "begin send850", picks = 1},Option {what = "begin replace850", picks = 2}]]
+  ok   every move of the script was among what its pause listed: []
+  ok   on the buggy platform the chosen case fails at replace850's settle step: [(KindSettle,"replace850")]
+  ok   the case as played is one the engine's walk plays, item for item: Right ()
+  ok   its moves are the run's narrowed case's: (["send850","replace850"],["send850","replace850"])
+  ok   kept as a regression case, it replays to the same failure at the same step
+  ok   with every step's record the same
+  ok   and passes once the platform is fixed
+  ok   on a sound platform six chosen moves pass: ["send850","send850","replace850","send850","replace850","replace850"]
+  ok   that case too is one the engine's walk plays: Right ()
+  ok   and replays as passed, every step's record the same
+  ok   a pause lists [3,4,4,4] ways (the first four pauses)
+question 4, what listing the moves costs (the toy program):
+  ok   200 chosen moves pass: 200 settled, 700 steps
+  ok   a listing takes (microseconds) at pause 1, 50, 100, 200: [3,4,5,11]; the slowest 3385, the ways listed at the last 4
+
+real	0m2.088s
+user	0m2.030s
+sys	0m0.028s
+EXIT 0
