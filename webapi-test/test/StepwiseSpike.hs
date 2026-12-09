@@ -53,7 +53,7 @@ import           Test.QuickCheck.DynamicLogic (runDL)
 import           Test.QuickCheck.DynamicLogic.Internal (DynFormula (..), DynLogicTest (..), generateDLTest)
 import           Test.QuickCheck.StateModel (initialAnnotatedState)
 import           Control.Monad (forM)
-import           Data.List (findIndex, sortOn)
+import           Data.List (findIndex, sort, sortOn)
 import           Data.Word (Word64)
 import           Test.WebApi.DynamicLogic
 import           Test.WebApi.Moves
@@ -289,9 +289,11 @@ walkParity = do
     drawn <- fmap concat $ forM [1 .. 30] $ \n -> map ((,) n) <$> QC.generate (QC.vectorOf 20 (QC.resize n (generateDLTest (dlAt n) n)))
     let scripts = [ (n, caseItemsOf t) | (n, t@(DLScript _)) <- drawn ]
         both n items = (replayTest webApiReplayHooks (dlAt n) items, replayStepwise webApiReplayHooks (dlAt n) items)
+        -- both walks play the items and give the same test, and that test's items are the ones handed in. A refusal
+        -- never counts: the engine's walk plays every prefix of a case the program plays (a case may end before
+        -- its program does), so the walk an item at a time has to play each one too
         same n items = case both n items of
           (Right a, Right b) -> caseItemsOf a == caseItemsOf b && caseItemsOf a == items && show a == show b
-          (Left _, Left _) -> True
           _ -> False
         whole = [ same n items | (n, items) <- scripts ]
         cuts = [ same n (take k items) | (n, items) <- scripts, k <- [0 .. length items] ]
@@ -303,8 +305,8 @@ walkParity = do
       [ check ("tests drawn from the program: " <> show (length scripts) <> " of " <> show (length drawn) <> ", " <> show (sum (map (length . snd) scripts)) <> " items, the longest " <> show (maximum (0 : map (length . snd) scripts))) (length scripts > 100)
       , check ("the whole walk replays every one of them: " <> show (length played)) (length played == length scripts)
       , check ("walked one item at a time, each gives the same test: " <> show (length (filter id whole)) <> " of " <> show (length whole)) (and whole)
-      , check ("and so does every prefix of each (a case cut short): " <> show (length (filter id cuts)) <> " of " <> show (length cuts)) (and cuts)
-      , check ("a case whose first move is gone is refused by both: " <> show (take 1 refusals)) (not (null refusals) && all (\(a, b) -> a /= Nothing && b /= Nothing) refusals)
+      , check ("and so does every prefix of each (a case cut short), none refused by either walk: " <> show (length (filter id cuts)) <> " of " <> show (length cuts)) (and cuts)
+      , check ("a case whose first move is gone is refused by both, for the same reason (" <> show (length refusals) <> " cases): " <> show (take 1 refusals)) (not (null refusals) && all (\(a, b) -> a /= Nothing && a == b) refusals)
       ]
 
 -- | Questions 2 and 3. A known case played by the engine's replay (the whole case walked, then played by
@@ -320,15 +322,32 @@ knownCases = do
   long <- reify (model sound0) $ \(_ :: Proxy s) -> do
     let dl = unDynFormula (runDL initialAnnotatedState (scenario @s sound0 1)) 30
     ts <- QC.generate (QC.vectorOf 60 (generateDLTest dl 30))
-    pure (take 1 (sortOn (\CaseRecord {items} -> negate (length items)) [ CaseRecord {format = caseFormat, scenario = "toy", property = "orders", size = 30, items = caseItemsOf t} | t@(DLScript _) <- ts ]))
+    pure (sortOn (\CaseRecord {items} -> negate (length items)) [ CaseRecord {format = caseFormat, scenario = "toy", property = "orders", size = 30, items = caseItemsOf t} | t@(DLScript _) <- ts ])
   a <- concat <$> mapM (alike "the narrowed failing case, on the buggy platform" (newPlatform True True)) failing
   b <- concat <$> mapM (alike "the same case, on a sound platform" (newPlatform False True)) failing
-  c <- concat <$> mapM (alike "a long case that passes" (newPlatform False True)) long
+  c <- concat <$> mapM (alike "a long case that passes" (newPlatform False True)) (take 1 long)
   none <- check "there is a failing case and a long one to play" (not (null failing) && not (null long))
-  pure (none : a ++ b ++ c)
+  -- the same four held of every case drawn, on a sound platform and on the buggy one (where a case with a
+  -- replacement fails, in both plays at the same step)
+  let drawn = [ d | d@CaseRecord {items} <- long, not (null [ () | ItemMove MoveRecord {kind = "begin"} <- items ]) ]
+  onSound <- mapM (compared (newPlatform False True)) drawn
+  onBuggy <- mapM (compared (newPlatform True True)) drawn
+  let holds = filter (and . map snd . snd)
+      failed = length . filter (\(passed, _) -> not passed)
+  wide <- sequence
+    [ check ("every case drawn, played both ways on a sound platform, the four hold: " <> show (length (holds onSound)) <> " of " <> show (length onSound) <> ", none failing") (length drawn > 20 && length (holds onSound) == length onSound && failed onSound == 0)
+    , check ("and on the buggy platform: " <> show (length (holds onBuggy)) <> " of " <> show (length onBuggy) <> ", " <> show (failed onBuggy) <> " of them failing in both plays at the same step") (length (holds onBuggy) == length onBuggy && failed onBuggy > 0 && failed onBuggy < length onBuggy)
+    ]
+  pure (none : a ++ b ++ c ++ wide)
   where
     alike :: String -> IO Platform -> CaseRecord -> IO [Bool]
-    alike label mk c@CaseRecord {size, items} = do
+    alike label mk c@CaseRecord {items} = do
+      (_, held) <- compared mk c
+      putStrLn ("  " <> label <> " (" <> show (length items) <> " items, " <> show (length [ () | ItemMove MoveRecord {kind = "begin"} <- items ]) <> " moves):")
+      mapM (uncurry check) held
+    -- a case played by the engine's replay and by the spike's loop: whether it passed, and the four things held of it
+    compared :: IO Platform -> CaseRecord -> IO (Bool, [(String, Bool)])
+    compared mk c@CaseRecord {size, items} = do
       pfA <- mk
       engine <- replay pfA [c]
       pfB@Platform {docs} <- mk
@@ -341,18 +360,23 @@ knownCases = do
           (propStepwiseCase ps (Just rec) (runWebApis emptyApp) dl (\n nm -> readIORef docs >>= \ds -> threadDelay 2000 >> modifyIORef' pauses ((n, nm, length ds) :)) items)
       played <- takeSteps rec
       seen <- reverse <$> readIORef pauses
-      let begins = [ n | ItemMove MoveRecord {n, kind = "begin"} <- items ]
+      let begins = [ (n, fqn) | ItemMove MoveRecord {n, kind = "begin", fqn} <- items ]
           docsSeen = map (\(_, _, d) -> d) seen
-          ended = (if QC.isSuccess res then ReplayPassed else ReplayFailed, fst (stepsFailure played))
+          failedAt = fst (stepsFailure played)
+          ended = (if QC.isSuccess res then ReplayPassed else ReplayFailed, failedAt)
           engineEnded = [ (replayOutcome, replayAt) | ReplayRecord {replayOutcome, replayAt} <- engine ]
           engineSteps = concat [ replaySteps | ReplayRecord {replaySteps} <- engine ]
-      putStrLn ("  " <> label <> " (" <> show (length items) <> " items, " <> show (length begins) <> " moves):")
-      sequence
-        [ check ("  both plays end alike: " <> show ended) (engineEnded == [ended])
-        , check ("  every step's record is the same: " <> show (length played) <> " steps") (map shape played == map shape engineSteps && not (null played))
-        , check ("  the pause is called before each move, in order: " <> show (map (\(n, _, _) -> n) seen)) (map (\(n, _, _) -> n) seen == take (length seen) begins && not (null seen))
-        , check ("  and at each the moves before it have reached the platform (its documents so far): " <> show docsSeen) (docsSeen == scanl1 max docsSeen && (length docsSeen < 2 || last docsSeen > head docsSeen))
-        ]
+          -- the pauses due: one before every move of the case, up to the step it failed at and none after
+          due = maybe begins (\k -> filter ((<= k) . fst) begins) failedAt
+          -- the documents due at each: every move before a pause has settled, so it left its 850 and the 855 that
+          -- answers it (the buggy platform's unanswered replacement fails its case there: no pause comes after it)
+          docsDue = take (length due) [0, 2 ..] :: [Int]
+      pure ( QC.isSuccess res
+           , [ ("  both plays end alike: " <> show ended, engineEnded == [ended])
+             , ("  every step's record is the same: " <> show (length played) <> " steps", map shape played == map shape engineSteps && not (null played))
+             , ("  the pause is called before each move and no other, by its number and name: " <> show (map (\(n, _, _) -> n) seen), map (\(n, nm, _) -> (n, nm)) seen == due && not (null due))
+             , ("  and at each the platform holds exactly what the moves before it left (its documents): " <> show docsSeen, docsSeen == docsDue)
+             ] )
 
 -- | A case chosen a move at a time against the platform: at each pause the script's next move is looked for among
 -- what the program allows. What each pause listed, how long each listing took (ns), QuickCheck's result, the
@@ -427,8 +451,14 @@ chosenCases = do
     , check ("on a sound platform six chosen moves pass: " <> show [ operation | StepRecord {kind = KindSettle, operation} <- playedS ]) (QC.isSuccess resS && null missingS && length [ () | StepRecord {kind = KindSettle} <- playedS ] == length scriptS)
     , check ("that case too is one the engine's walk plays: " <> show againS) (againS == Right ())
     , check "and replays as passed, every step's record the same" ([ replayOutcome | ReplayRecord {replayOutcome} <- replayedS ] == [ReplayPassed] && concat [ map shape replaySteps | ReplayRecord {replaySteps} <- replayedS ] == map shape playedS)
-    , check ("a pause lists " <> show (map length (take 4 listedS)) <> " ways (the first four pauses)") (not (null listedS))
+    , check ("on the sound platform each of its " <> show (length listedS) <> " pauses lists what its place allows, a replacement at every one but the first: " <> show (map length listedS) <> " ways")
+        (map (Set.fromList . map (\Option {what} -> what)) listedS == waysAt (length scriptS + 1))
     ]
+
+-- | What the pauses of a play on a sound platform list, by name: a stop and a new order at the first, and a
+-- replacement too at each one after it (every order there has been acknowledged).
+waysAt :: Int -> [Set.Set Text]
+waysAt pauses = take pauses (Set.fromList ["stop", "begin send850"] : repeat (Set.fromList ["stop", "begin send850", "begin replace850"]))
 
 -- | Question 4, on the toy: how long a pause's listing takes as a case grows (the things a pick chooses among
 -- grow with it), and what a move takes in all.
@@ -441,7 +471,12 @@ listingCost = do
   let micros = map (\ns -> fromIntegral ns / 1000 :: Double) took
       at k = if k < length micros then micros !! k else 0
       settles = length [ () | StepRecord {kind = KindSettle} <- played ]
+      median = if null micros then 0 else sort micros !! (length micros `div` 2)
+      slowest = maximum (0 : micros)
   sequence
     [ check ("200 chosen moves pass: " <> show settles <> " settled, " <> show (length played) <> " steps") (QC.isSuccess res && null missing && settles == 200)
-    , check ("a listing takes (microseconds) at pause 1, 50, 100, 200: " <> show (map (\k -> round (at k) :: Int) [0, 49, 99, 199]) <> "; the slowest " <> show (round (maximum (0 : micros)) :: Int) <> ", the ways listed at the last " <> show (length (last ([] : listed)))) (not (null micros))
+    , check ("every one of its " <> show (length listed) <> " pauses lists what its place allows (200 moves and the stop after them)") (map (Set.fromList . map (\Option {what} -> what)) listed == waysAt 201)
+    -- the limits are a person's wait, not the toy's speed: a listing is a thousandth of what a pause may take
+    , check ("a listing takes (microseconds) at pause 1, 50, 100, 200: " <> show (map (\k -> round (at k) :: Int) [0, 49, 99, 199]) <> "; the median " <> show (round median :: Int) <> " (under 1000), the slowest " <> show (round slowest :: Int) <> " (under 100000)")
+        (length micros == 201 && median < 1000 && slowest < 100000)
     ]
