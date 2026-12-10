@@ -532,8 +532,12 @@ data Pause s c xstate apps = Pause
   { phase :: Phase
   , number :: Int
     -- ^ the move it is before, counted in its case from 1
+  , following :: Bool
+    -- ^ whether the play follows a case: a known one, as far as it goes,
+    -- until a move not its own is played
   , ahead :: Maybe (Planned (ApiState s c xstate apps))
-    -- ^ the case's own next move, while the play follows a case
+    -- ^ the case's own next move, while the play follows a case (none: the
+    -- case has no move left)
   , ways :: [MoveWay]
     -- ^ the moves the program allows from here
   , mayEnd :: Bool
@@ -564,14 +568,15 @@ data Decision st
 --   stop the play there, cut the run: a call that is blocked is
 --   interrupted.
 -- * @playing@ is told the case as it stands with the move about to play in
---   it (and that move's number), before any of the move is performed: what
+--   it (that move's number, the case's size, its items), before any of the
+--   move is performed: what
 --   a regression case of the play would keep, however the move comes out.
 -- * @seed@ fixes what 'plan' draws: the same seed, pause and attempt draw
 --   the same move.
 data Stepper s c xstate apps = Stepper
   { seed :: Int
   , decide :: Pause s c xstate apps -> IO (Decision (ApiState s c xstate apps))
-  , playing :: Int -> [CaseItem] -> IO ()
+  , playing :: Int -> Int -> [CaseItem] -> IO ()
   }
 
 -- | The stepper of a play that only waits: the case's own moves, each
@@ -582,7 +587,7 @@ waiting told = Stepper
   , decide = \Pause {phase, ahead} -> case ahead of
       Just Planned {name, info} -> PlayAhead <$ told MoveNext {phase, name, info}
       Nothing -> pure PlayAhead
-  , playing = \_ _ -> pure ()
+  , playing = \_ _ _ -> pure ()
   }
 
 -- ---------------------------------------------------------------------------
@@ -693,8 +698,8 @@ steppedBody rec Stepper {seed, decide, playing} dl size items0 = do
        -> PropertyM (ReaderT WebApiSessionsCxt (WebApiSessions apps)) ([String], [Polarity])
     go w env following k acc = case following of
       Just items -> case nextSegment items of
-        SegEnd -> pauseAt w env Nothing [] k acc
-        SegMove seg rest -> pauseAt w env (Just seg) rest k acc
+        SegEnd -> pauseAt True w env Nothing [] k acc
+        SegMove seg rest -> pauseAt True w env (Just seg) rest k acc
         SegStep pre m rest -> case foldM advancePick w pre of
           Left why -> blocked why
           Right w1 -> case advanceMove webApiReplayHooks w1 m of
@@ -706,7 +711,7 @@ steppedBody rec Stepper {seed, decide, playing} dl size items0 = do
       Nothing ->
         let ws = waysAt k w
         in if any (isJust . beginsMove) ws
-             then pauseAt w env Nothing [] k acc
+             then pauseAt False w env Nothing [] k acc
              else outside ws w env acc (\w' env' acc' -> go w' env' Nothing k acc')
     -- a step outside any move, as the program gives it: played, and on; none: the case is over
     outside ws w env acc on = case filter (\way -> isStep way && isNothing (beginsMove way)) ws of
@@ -734,7 +739,7 @@ steppedBody rec Stepper {seed, decide, playing} dl size items0 = do
     playStep stHere env step (names, polars) = do
       (_, env', ns, ps) <- runSteps stHere env [step]
       pure (env', (reverse ns ++ names, reverse ps ++ polars))
-    pauseAt w env seg rest k acc = case traverse (planItems w) seg of
+    pauseAt followed w env seg rest k acc = case traverse (planItems w) seg of
       Left why -> blocked why
       Right aheadPlan -> do
         let ws = waysAt k w
@@ -763,12 +768,12 @@ steppedBody rec Stepper {seed, decide, playing} dl size items0 = do
           -- a step before the move that was never sealed is final now
           sealStep rec
           ph <- phaseNow rec
-          decide Pause { phase = ph, number = k, ahead = aheadPlan, ways = moveWays, mayEnd = mayEndHere
+          decide Pause { phase = ph, number = k, following = followed, ahead = aheadPlan, ways = moveWays, mayEnd = mayEndHere
                        , model = (\Walk {state = stNow} -> underlyingState stNow) w, lookUp = lookUpVar env, soFar = played, plan = planChoice }
         let playIt p@Planned {moveItems, toPlay, walkAfter} following' = do
               io . unbudgeted $ do
                 caseAsPlayed rec size (played ++ moveItems)
-                playing k (played ++ moveItems)
+                playing k size (played ++ moveItems)
               (env', acc') <- foldM (\(e, a) (stHere, step) -> playStep stHere e step a) (env, acc) toPlay
               p `seq` go walkAfter env' following' (k + 1) acc'
         case (d, aheadPlan) of

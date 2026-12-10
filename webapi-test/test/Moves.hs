@@ -1117,16 +1117,18 @@ data Seen = Seen
   , offered :: [(Text, Int, [Value])]
   , ends :: Bool
   , before :: Int
+  , follows :: Bool
   }
   deriving (Eq, Show)
 
 pauseSeen :: Pause s () NoXState '[] -> Seen
-pauseSeen Pause {number, ahead, ways, mayEnd, soFar} = Seen
+pauseSeen Pause {number, following, ahead, ways, mayEnd, soFar} = Seen
   { at = number
   , own = (\pl -> let PlannedMove {name} = plannedMove pl in name) <$> ahead
   , offered = [ (name, length alternatives, nub [ from | alt <- alternatives, WayPick {placed = Just PickPlace {place = "thing" : _, from}} <- alt ]) | MoveWay {name, alternatives} <- ways ]
   , ends = mayEnd
   , before = length soFar
+  , follows = following
   }
 
 -- | What a test answers at a pause: the case's own next move, the end of
@@ -1155,7 +1157,7 @@ chosenPlay pf sd items decideIt = do
   rec <- newRecorderFor "toy" "orders" []
   told <- newIORef []
   reify (model pf) $ \(ps :: Proxy s) ->
-    replayCasesChosen rec ps (runWebApis emptyApp) Stepper {seed = sd, decide = decideIt, playing = \_ its -> modifyIORef' told (its :)} (scenarioQ @s pf)
+    replayCasesChosen rec ps (runWebApis emptyApp) Stepper {seed = sd, decide = decideIt, playing = \_ _ its -> modifyIORef' told (its :)} (scenarioQ @s pf)
       [CaseRecord {format = caseFormat, scenario = "toy", property = "orders", size = 30, items}]
   RunTrace {replays} <- readRunTrace rec
   (,) replays . reverse <$> readIORef told
@@ -1187,7 +1189,7 @@ chosenRun pf decideIt = do
   told <- newIORef []
   res <- reify (model pf) $ \(ps :: Proxy s) ->
     QC.quickCheckWithResult QC.stdArgs {QC.maxSuccess = 1, QC.chatty = False, QC.replay = Just (mkQCGen 7, 0), QC.maxDiscardRatio = 1}
-      (propDLChosen rec ps (runWebApis emptyApp) Stepper {seed = 11, decide = decideIt, playing = \_ its -> modifyIORef' told (its :)} (scenarioQ @s pf))
+      (propDLChosen rec ps (runWebApis emptyApp) Stepper {seed = 11, decide = decideIt, playing = \_ _ its -> modifyIORef' told (its :)} (scenarioQ @s pf))
   trace <- readRunTrace rec
   (,,) res trace . reverse <$> readIORef told
 
@@ -1316,11 +1318,11 @@ chosenPlays = do
     , check ("a known case of " <> show (length (settledIn kept)) <> " moves is offered move by move, its own next move first: " <> show [ (at, own) | Seen {at, own} <- seenK ])
         (length (settledIn kept) >= 3 && [ (at, own) | Seen {at, own} <- take 2 seenK ] == zip [1, 2] (map Just (take 2 (settledIn kept))))
     , check ("left at its second move, the play follows no case from there: " <> show (map settledIn toldK, [ own | Seen {own} <- drop 2 seenK ]))
-        (map settledIn toldK == [take 1 (settledIn kept), take 1 (settledIn kept) ++ ["send850"]] && [ own | Seen {own} <- drop 2 seenK ] == [Nothing] && map fst (outcomes playedK) == [ReplayPassed])
+        (map settledIn toldK == [take 1 (settledIn kept), take 1 (settledIn kept) ++ ["send850"]] && [ (own, follows) | Seen {own, follows} <- seenK ] == [(Just "send850", True), (Just (settledIn kept !! 1), True), (Nothing, False)] && map fst (outcomes playedK) == [ReplayPassed])
     , check "what it played of the known case is the known case's, item for item, and the chosen move follows it"
         (case toldK of { [one, both] -> one == take (length one) kept && take (length one) both == one && (Just (trailOf "send850" ++ ["qty"]), toJSON (3 :: Int)) `elem` picksOf (drop (length one) both); _ -> False })
     , check ("a known case played to its last move has none of its own left, and a move chosen there plays on: " <> show ([ own | Seen {own} <- seenL ], map settledIn toldL))
-        ([ own | Seen {own} <- seenL ] == map Just (settledIn two) ++ [Nothing, Nothing] && map (length . settledIn) toldL == [1, 2, 3] && map fst (outcomes playedL) == [ReplayPassed])
+        ([ (own, follows) | Seen {own, follows} <- seenL ] == map (\m -> (Just m, True)) (settledIn two) ++ [(Nothing, True), (Nothing, False)] && map (length . settledIn) toldL == [1, 2, 3] && map fst (outcomes playedL) == [ReplayPassed])
     , check ("a property run on the loop and decided by the test fails where the chosen case does: " <> show (length casesB) <> " case") (not (QC.isSuccess resB) && length casesB == 1 && null triesB)
     , check "its record keeps the case as it was played (not the case the property drew), and that is the run's finding"
         (keptOf firstB == take 1 (reverse toldRB) && not (null toldRB) && keptOf narrowedB == keptOf firstB && map settledIn (keptOf firstB) == [["send850", "replace850"]])

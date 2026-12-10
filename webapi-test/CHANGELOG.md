@@ -14,8 +14,9 @@ changes; a kept case reads and replays as before.
     case (`ahead`), the moves the program allows from here (`ways`: each
     with the weight its branch carries and every way it may begin, one for
     each thing a move's pick may take), whether the case may end
-    (`mayEnd`), the model and the values bound so far, the case as played
-    so far, and `plan`.
+    (`mayEnd`), whether the play still follows a case (`following`), the
+    model and the values bound so far, the case as played so far, and
+    `plan`.
   * `plan` works a move out and plays none of it: the program is walked
     through the move on the model alone, each value drawn. A `Choice`
     names the move (none: one drawn by the program's weights), which way
@@ -33,7 +34,8 @@ changes; a kept case reads and replays as before.
     there; or the case ends (what the program writes after its moves still
     plays).
   * The stepper's `playing` is told the case with the move about to play
-    in it, before any of the move is performed.
+    in it (the move's number, the case's size, its items), before any of
+    the move is performed.
 * **A pick may say where it was written** (`Test.WebApi.Case.Written`,
   `Test.WebApi.Moves.forAllWritten`): the trail of the rule that draws it,
   what it is drawn from (the words of the layer that wrote the draw), and
