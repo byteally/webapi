@@ -1,5 +1,60 @@
 # Revision history for webapi-test
 
+## 0.10.0.0 -- 2026-12-10 (zenbridge #2920: a play decided a move at a time)
+
+On 0.9.0.0's step loop. Nothing a run that plays its cases whole does
+changes; a kept case reads and replays as before.
+
+* **A play on the step loop may be decided before each move**
+  (`Test.WebApi.Stepwise`): `propDLChosen` and `replayCasesChosen` take a
+  `Stepper`, asked at every pause with a `Pause` and answering a
+  `Decision`. `propDLStepped` and `replayCasesStepped` are those two with
+  a stepper that only waits (`waiting`), their behaviour as it was.
+  * A `Pause` carries the case's own next move while the play follows a
+    case (`ahead`), the moves the program allows from here (`ways`: each
+    with the weight its branch carries and every way it may begin, one for
+    each thing a move's pick may take), whether the case may end
+    (`mayEnd`), the model and the values bound so far, the case as played
+    so far, and `plan`.
+  * `plan` works a move out and plays none of it: the program is walked
+    through the move on the model alone, each value drawn. A `Choice`
+    names the move (none: one drawn by the program's weights), which way
+    it begins (none: one drawn), the values held for its draws and an
+    attempt number. The same seed, pause and attempt give the same move.
+  * A `Planned` move shows its values by their place among the move's
+    draws and the rule that drew each, the fresh values it will make (by
+    label, not made), the move as a case keeps it, and the model once it
+    has settled as predicted.
+  * A value held (`Hold`) must be one its draw could have produced when
+    `must` is set, and the move is refused naming the draw; otherwise a
+    value that does not fit is drawn again and the move says so.
+  * A `Decision`: the case's own next move plays (a known case with none
+    left ends); another move plays, and the play follows no case from
+    there; or the case ends (what the program writes after its moves still
+    plays).
+  * The stepper's `playing` is told the case with the move about to play
+    in it, before any of the move is performed.
+* **A pick may say where it was written** (`Test.WebApi.Case.Written`,
+  `Test.WebApi.Moves.forAllWritten`): the trail of the rule that draws it,
+  what it is drawn from (the words of the layer that wrote the draw), and
+  whether a value is one the draw could have produced. A case keeps it as
+  the plain pick it stands for, under the same type word, with its place
+  beside it (`"at"`, absent from a case kept before). The generator and
+  the narrowing are `forAllNonVariableQ`'s: the same value under the same
+  seed.
+* `Test.WebApi.Moves.pickAt` draws its thing by such a pick:
+  `["thing", track, stage]`, drawn from the things it chose among, by id.
+* **A case played on the step loop is kept as played**
+  (`Test.WebApi.Trace.caseAsPlayed`). A drawn case that fails on the loop
+  is in the trace as far as the move it failed in, not with the moves the
+  property drew after it; replayed, it fails at the same step.
+* The `moves` suite gains a group of 30 checks (148 in all): a case nobody
+  drew, chosen a move at a time and kept; the same on a platform that does
+  not acknowledge a replacement; a person's values (held, refused, drawn
+  again), the fresh value named, the prediction fed; a draw by the
+  scenario's weights; a known case left part-way, and one played past its
+  last move; a property's run closing the case in its record as played.
+
 ## 0.9.0.0 -- 2026-12-10 (zenbridge #2920: a case played on the step loop)
 
 A case can be played one step at a time, and the play that waits before a

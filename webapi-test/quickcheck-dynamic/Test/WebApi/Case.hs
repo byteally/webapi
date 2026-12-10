@@ -1,5 +1,8 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -30,6 +33,12 @@ module Test.WebApi.Case
     -- * Picks
   , encodePick
   , decodePick
+    -- * A pick that says where it was written
+  , Written (..)
+  , PickPlace (..)
+  , pickPlace
+  , pickFits
+  , pickLike
     -- * Variables
   , varIndex
   ) where
@@ -37,12 +46,13 @@ module Test.WebApi.Case
 import           Control.Applicative ((<|>))
 import           Data.Aeson (FromJSON (..), ToJSON (..), Value (..), object, withObject, (.:), (.:?), (.!=), (.=))
 import qualified Data.Aeson.Types as A
+import           Data.Kind (Type)
 import           Data.Maybe (fromMaybe)
 import           Data.Text (Text)
 import qualified Data.Text as T
 import           Data.Typeable (Typeable, cast, eqT, (:~:) (..))
 import           Numeric.Natural (Natural)
-import           Test.QuickCheck.StateModel.Variables (HasNoVariables (..), Var, mkVar)
+import           Test.QuickCheck.StateModel.Variables (HasNoVariables (..), HasVariables (..), Var, mkVar)
 import           Text.Read (readMaybe)
 import qualified Type.Reflection as R
 
@@ -71,9 +81,53 @@ data CaseItem
 
 -- | A pick, by the type it was drawn at and its value. A variable picked
 -- ('Test.QuickCheck.DynamicLogic.forAllVar') is the move that bound it.
+-- @written@ is where the program wrote the draw (zenbridge #2920), for a
+-- pick that says so ('Written'); a case kept before picks said it has
+-- none, and replays as it did.
 data PickRecord = PickRecord
   { pickType :: Text
   , value :: Value
+  , written :: Maybe [Text]
+  }
+  deriving (Eq, Show)
+
+-- | A pick that says where it was written and what it was drawn from
+-- (zenbridge #2920): what a quantifier of the program draws when whoever
+-- plays a case one move at a time is to be shown the value by the rule
+-- that drew it, and may give a value of their own in its place.
+--
+-- * @place@: the trail of the rule that draws it.
+-- * @from@: what it is drawn from, in the words of the layer that wrote
+--   the draw (a range, the texts, a data set by name), for whoever shows
+--   it. The engine does not read it.
+-- * @allows@: whether a value is one this draw could have produced. A
+--   quantifier's own test (@isaQ@) may take more: a replayed case keeps a
+--   value its draw would no longer produce.
+--
+-- It is kept in a case as the plain pick it stands for
+-- (@HasNoVariables a@: the same type word, the same value), with its
+-- place beside it, and is read back from a case that kept the plain pick.
+-- Two are equal when their values are, and one is shown as its value.
+data Written a = Written
+  { place :: [Text]
+  , from :: Value
+  , allows :: a -> Bool
+  , drawn :: a
+  }
+
+instance Eq a => Eq (Written a) where
+  Written {drawn = a} == Written {drawn = b} = a == b
+
+instance Show a => Show (Written a) where
+  showsPrec d Written {drawn} = showsPrec d drawn
+
+instance HasVariables (Written a) where
+  getAllVariables _ = mempty
+
+-- | Where a pick was written and what it was drawn from, for one that says so.
+data PickPlace = PickPlace
+  { place :: [Text]
+  , from :: Value
   }
   deriving (Eq, Show)
 
@@ -134,10 +188,10 @@ instance FromJSON CaseItem where
     (ItemPick <$> o .: "pick") <|> (ItemMove <$> o .: "move")
 
 instance ToJSON PickRecord where
-  toJSON PickRecord {..} = object ["type" .= pickType, "value" .= value]
+  toJSON PickRecord {..} = object (["type" .= pickType, "value" .= value] ++ [ "at" .= w | Just w <- [written] ])
 
 instance FromJSON PickRecord where
-  parseJSON = withObject "a pick" $ \o -> PickRecord <$> o .: "type" <*> o .: "value"
+  parseJSON = withObject "a pick" $ \o -> PickRecord <$> o .: "type" <*> o .: "value" <*> o .:? "at"
 
 instance ToJSON MoveRecord where
   toJSON MoveRecord {..} = object
@@ -170,10 +224,12 @@ instance FromJSON LinkRecord where
 -- or a variable. Anything else is kept by its 'show' alone, and a replay
 -- says it cannot read it back.
 encodePick :: forall a. (Typeable a, Show a) => (Int -> Int) -> a -> PickRecord
-encodePick moveOfVar a = fromMaybe opaque (plain <|> wrapped <|> variable)
+encodePick moveOfVar a = fromMaybe opaque (plain <|> wrapped <|> placed <|> variable)
   where
     ty = T.pack (show (R.typeRep @a))
-    pick v = PickRecord {pickType = ty, value = v}
+    pick v = PickRecord {pickType = ty, value = v, written = Nothing}
+    -- a pick that says where it was written: kept as the plain pick it stands for, its place beside it
+    placed = withWritten a (\(Written {place, drawn} :: Written x) -> PickRecord {pickType = plainWord @x, value = toJSON drawn, written = Just place})
     opaque = pick (object ["shown" .= show a])
     plain = pick <$> plainValue a
     wrapped = pick <$> wrappedValue a
@@ -213,11 +269,18 @@ wrappedValue a =
 -- why it cannot be: the program draws another type there, or the value
 -- was kept by its 'show' alone.
 decodePick :: forall a. Typeable a => (Int -> Int) -> PickRecord -> Either Text a
-decodePick varOfMove PickRecord {pickType, value}
+decodePick varOfMove PickRecord {pickType, value, written}
   | pickType /= ty = Left ("a pick drawn as " <> pickType <> " is now drawn as " <> ty)
-  | otherwise = maybe (Left ("a pick of type " <> ty <> " cannot be read back")) Right (plain <|> wrapped <|> variable)
+  | otherwise = maybe (Left ("a pick of type " <> ty <> " cannot be read back")) Right (plain <|> wrapped <|> placed <|> variable)
   where
-    ty = T.pack (show (R.typeRep @a))
+    -- a pick that says where it was written is kept under the plain pick's type word
+    ty = fromMaybe (T.pack (show (R.typeRep @a))) (writtenWord @a)
+    asPlaced :: forall (x :: Type). (Typeable x, FromJSON x) => Maybe a
+    asPlaced = case eqT @a @(Written x) of
+      Just Refl -> (\x -> Written {place = fromMaybe [] written, from = Null, allows = const True, drawn = x}) <$> parsed @x
+      Nothing -> Nothing
+    placed = asPlaced @Int <|> asPlaced @Integer <|> asPlaced @Natural <|> asPlaced @Bool
+         <|> asPlaced @Text <|> asPlaced @Double <|> asPlaced @()
     parsed :: forall x. FromJSON x => Maybe x
     parsed = A.parseMaybe parseJSON value
     as :: forall x. (Typeable x, FromJSON x) => Maybe a
@@ -241,6 +304,56 @@ decodePick varOfMove PickRecord {pickType, value}
     mkVarAt i = case R.typeRep @a of
       R.App con _ | Just R.HRefl <- R.eqTypeRep con (R.typeRep @Var) -> mkVar i
       _ -> error "decodePick: not a variable"
+
+-- | The type word a plain pick of the type is kept under.
+plainWord :: forall (x :: Type). Typeable x => Text
+plainWord = T.pack (show (R.typeRep @(HasNoVariables x)))
+
+-- | A pick taken as one that says where it was written, when it is one (of
+-- a plain type: the ones a case keeps by value).
+withWritten :: forall a r. Typeable a => a -> (forall x. (Typeable x, ToJSON x, FromJSON x) => Written x -> r) -> Maybe r
+withWritten a k = tryAt @Int <|> tryAt @Integer <|> tryAt @Natural <|> tryAt @Bool <|> tryAt @Text <|> tryAt @Double <|> tryAt @()
+  where
+    tryAt :: forall (x :: Type). (Typeable x, ToJSON x, FromJSON x) => Maybe r
+    tryAt = k <$> cast @a @(Written x) a
+
+-- | The type word a pick of the type is kept under, when the type is a
+-- pick that says where it was written.
+writtenWord :: forall (a :: Type). Typeable a => Maybe Text
+writtenWord = tryAt @Int <|> tryAt @Integer <|> tryAt @Natural <|> tryAt @Bool <|> tryAt @Text <|> tryAt @Double <|> tryAt @()
+  where
+    tryAt :: forall (x :: Type). Typeable x => Maybe Text
+    tryAt = case eqT @a @(Written x) of
+      Just Refl -> Just (plainWord @x)
+      Nothing -> Nothing
+
+-- | Where a pick was written and what it was drawn from, when it says so.
+pickPlace :: forall a. Typeable a => a -> Maybe PickPlace
+pickPlace a = withWritten a (\Written {place, from} -> PickPlace {place, from})
+
+-- | Whether a value is one the draw could have produced, by the draw's own
+-- word: @sample@ is a value the program's quantifier drew (it carries the
+-- draw's test), @candidate@ the value asked about. A pick that does not
+-- say where it was written allows anything here (its quantifier's own test
+-- stands).
+pickFits :: forall (a :: Type). Typeable a => a -> a -> Bool
+pickFits sample candidate = fromMaybe True (tryAt @Int <|> tryAt @Integer <|> tryAt @Natural <|> tryAt @Bool <|> tryAt @Text <|> tryAt @Double <|> tryAt @())
+  where
+    tryAt :: forall (x :: Type). Typeable x => Maybe Bool
+    tryAt = case eqT @a @(Written x) of
+      Just Refl -> Just ((\Written {allows} Written {drawn} -> allows drawn) sample candidate)
+      Nothing -> Nothing
+
+-- | A value read back from a case, as the draw would have drawn it: a pick
+-- that says where it was written takes the sample's place (one read back
+-- has what its case kept, and no test of its own).
+pickLike :: forall (a :: Type). Typeable a => a -> a -> a
+pickLike sample candidate = fromMaybe candidate (tryAt @Int <|> tryAt @Integer <|> tryAt @Natural <|> tryAt @Bool <|> tryAt @Text <|> tryAt @Double <|> tryAt @())
+  where
+    tryAt :: forall (x :: Type). Typeable x => Maybe a
+    tryAt = case eqT @a @(Written x) of
+      Just Refl -> Just ((\Written {drawn} -> sample {drawn}) candidate)
+      Nothing -> Nothing
 
 -- | A variable's index (quickcheck-dynamic shows a variable as @var<n>@ and
 -- keeps its constructor to itself).

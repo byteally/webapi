@@ -71,6 +71,7 @@ module Test.WebApi.Trace
   , closeCut
   , beginCase
   , beginCaseWith
+  , caseAsPlayed
   , beginReplay
   , takeSteps
   , noteReplay
@@ -825,6 +826,13 @@ beginReplay Recorder {replaying} k = writeIORef replaying (Just k)
 -- | A case starts, and this is how a regression case would keep it.
 beginCaseWith :: Recorder -> Maybe (Int, [CaseItem]) -> IO ()
 beginCaseWith rec@Recorder {currentCase} c = beginCase rec >> writeIORef currentCase c
+
+-- | The open case as a regression case would keep it, said again while it
+-- plays (zenbridge #2920): a case played one move at a time is not known
+-- whole when it begins, so the play says what it is before each move. The
+-- case's close keeps the last one said.
+caseAsPlayed :: Recorder -> Int -> [CaseItem] -> IO ()
+caseAsPlayed Recorder {currentCase} size items = writeIORef currentCase (Just (size, items))
 
 -- | The steps played so far, taken (a replay's, which the runner closes
 -- itself).

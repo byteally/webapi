@@ -1,3 +1,5 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 -- | A scenario's moves, as DL (zenbridge #2714).
@@ -22,6 +24,7 @@ module Test.WebApi.Moves
   ( module Test.WebApi.Prediction
   , anyMoves
   , pickAt
+  , forAllWritten
   , Move (..)
   , MoveBody (..)
   , move
@@ -34,9 +37,14 @@ import qualified Data.Set as Set
 import           Data.Foldable (asum)
 import           Data.Text (Text)
 import qualified Data.Text as T
+import           Data.Aeson (Value, object, (.=))
+import           Data.Typeable (Typeable)
+import qualified Test.QuickCheck as QC
 import           Test.QuickCheck.DynamicLogic (DL, action, exactlyQ, forAllQ, getModelStateDL, stopping, weight)
+import           Test.QuickCheck.DynamicLogic.Quantify (withGenQ)
 import           Test.QuickCheck.StateModel.Variables (HasNoVariables (..))
 import           Test.QuickCheck.StateModel (Action, Any, StateModel, Var)
+import           Test.WebApi.Case (Written (..))
 import           Test.WebApi.Prediction
 import           Test.WebApi.StateModel
 import           Test.WebApi.Trace (StepInfo)
@@ -61,15 +69,38 @@ anyMoves n moves = loop
       HasNoVariables () <- forAllQ (exactlyQ (HasNoVariables ()))
       asum [ weight (fromIntegral n * w / total) >> m | (w, m) <- weighted ]
 
+-- | A value drawn by a quantifier that says where it was written
+-- ("Test.WebApi.Case".'Written'; zenbridge #2920): @place@ the trail of
+-- the rule that draws it, @from@ what it is drawn from as whoever shows it
+-- is to read it, @allows@ whether a value is one this draw could have
+-- produced. The generator, the quantifier's own test and its narrowing are
+-- 'Test.QuickCheck.DynamicLogic.forAllNonVariableQ'\'s over
+-- 'withGenQ': the same value under the same seed, kept in a case as that
+-- one keeps it.
+forAllWritten :: (Typeable a, Show a, Eq a) => [Text] -> Value -> (a -> Bool) -> QC.Gen a -> (a -> Bool) -> (a -> [a]) -> DL s a
+forAllWritten place from allows gen isa shr =
+  (\Written {drawn} -> drawn) <$> forAllQ (withGenQ (wr <$> gen) (\Written {drawn} -> isa drawn) (\Written {drawn} -> map wr (shr drawn)))
+  where
+    wr x = Written {place, from, allows, drawn = x}
+
 -- | A thing of the track at the stage, among those the guard allows, by
 -- position (a pick narrowing moves toward the oldest); 'empty' when there
 -- is none. The guard sees the whole prediction.
+--
+-- The pick says where it was written (zenbridge #2920): @["thing", track,
+-- stage]@, drawn from the things it chose among, each by its id in order
+-- (@{"track", "stage", "things"}@), so whoever lists a move's ways can say
+-- which thing each position is.
 pickAt :: (StateModel xstate, Eq (Action xstate Text)) => Text -> Text -> (Prediction -> Thing -> Bool) -> DL (ApiState s c xstate apps) Thing
 pickAt tr sg allowed = do
   ApiState {prediction} <- getModelStateDL
   case [ t | t <- thingsAt tr sg prediction, allowed prediction t ] of
     [] -> empty
-    ts -> elementsM ts
+    ts ->
+      let n = length ts
+          among i = i >= 0 && i < n
+          from = object ["track" .= tr, "stage" .= sg, "things" .= [ k | Thing {thingId = ThingId k} <- ts ]]
+      in (ts !!) <$> forAllWritten ["thing", tr, sg] from among (QC.choose (0, n - 1)) among (\i -> [0 .. i - 1])
 
 -- | A move, as the layer above builds it once its things are picked. A
 -- guard over several picks goes before it ('Control.Monad.guard'): once a

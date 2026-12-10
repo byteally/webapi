@@ -31,9 +31,9 @@ import           Control.Monad (forM, unless, void, when)
 import           System.Mem (getAllocationCounter)
 import           Test.WebApi.Budget
 import           Control.Monad.IO.Class (liftIO)
-import           Data.Aeson (object, toJSON, (.=))
+import           Data.Aeson (Value, object, toJSON, (.=))
 import           Data.IORef
-import           Data.List (isInfixOf, sortOn)
+import           Data.List (isInfixOf, nub, sortOn)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import           Data.Text (Text)
@@ -47,7 +47,7 @@ import           Test.QuickCheck.DynamicLogic.Internal (DynFormula (..), DynLogi
 import           Test.QuickCheck.Random (mkQCGen)
 import           Test.QuickCheck.StateModel (Any (..), HasVariables (..), LookUp, initialAnnotatedState, initialState)
 import           Test.WebApi (ClientRequest (..), WebApiSessionsConfig, addApp, emptyApp, runWebApis)
-import           Test.WebApi.Case (CaseItem (..), CaseRecord (..), MoveRecord (..), caseFormat)
+import           Test.WebApi.Case (CaseItem (..), CaseRecord (..), MoveRecord (..), PickPlace (..), PickRecord (..), caseFormat)
 import           Test.WebApi.DynamicLogic
 import           Test.WebApi.Moves
 import           Test.WebApi.Replay (caseItemsOf, replayTest, webApiReplayHooks)
@@ -273,6 +273,7 @@ main = do
     , walkParity
     , steppedCases
     , steppedRuns
+    , chosenPlays
     , namedChecks
     ]
   unless (and (concat results)) exitFailure
@@ -1024,6 +1025,11 @@ steppedRuns = do
   let begins = [ (k, ph, operation) | (k, StepEnded ph StepRecord {kind = KindBegin, operation}) <- zip [0 :: Int ..] evsB ]
       called = [ (k, ph, nm) | (MoveNext {phase = ph, name = nm}, k) <- calls ]
       itemsOf t = [ its | Just CaseTrace {replayable = Just CaseRecord {items = its}} <- [t] ]
+      playedB = concat (itemsOf firstB)
+      drawnW = concat (itemsOf firstW)
+      endsSettled its = case reverse its of
+        ItemMove MoveRecord {kind = "settle"} : _ -> True
+        _ -> False
       stepsOf = maybe [] (\CaseTrace {steps} -> map recordShape steps)
       triesSeen = [ () | StepEnded (Narrowing _) _ <- evsB ] ++ [ () | CaseEnded (Narrowing _) _ <- evsB ]
   -- a call that never returns: the first made after a move of its case, cut from outside
@@ -1057,7 +1063,9 @@ steppedRuns = do
     , check ("and the run is the one that plays each case whole: its cases, " <> show (length casesP)) (map line casesP == map line casesN && not (null casesN))
     , check ("and every event handed to the sink: " <> show (length evsP, length evsN)) (map event evsP == map event evsN)
     , check ("on the buggy platform it fails at the case the whole run fails at, the cases before it the same: case " <> show (length casesB)) (not (QC.isSuccess resB) && map line casesB == map line casesW && not (null casesB))
-    , check "its failing case is the one the whole run drew, item for item, with every step's record the same" (itemsOf firstB == itemsOf firstW && not (null (itemsOf firstB)) && stepsOf firstB == stepsOf firstW && not (null (stepsOf firstB)))
+    -- the case as played: what the whole run drew, as far as the move it failed in (a whole run keeps the case as drawn, the moves after the failure too)
+    , check ("its failing case is the one the whole run drew as far as it was played (" <> show (length playedB) <> " of " <> show (length drawnW) <> " items, ending at a move's settle), with every step's record the same")
+        (not (null playedB) && playedB == take (length playedB) drawnW && endsSettled playedB && stepsOf firstB == stepsOf firstW && not (null (stepsOf firstB)))
     , check ("nothing is narrowed (the whole run made " <> show (length triesW) <> " tries): no try, no event of one, and the run's finding is the failing case as it was played")
         (null triesB && null triesSeen && not (null triesW) && narrowedB == firstB && narrowedB /= Nothing)
     , check ("the call is made once before every move: " <> show (length called, length begins)) (map (\(_, ph, nm) -> (ph, nm)) called == map (\(_, ph, op) -> (ph, op)) begins && not (null begins))
@@ -1075,6 +1083,261 @@ steppedRuns = do
     event = \case
       StepEnded ph StepRecord {n, kind, operation, ok, inMove} -> (ph, Just (n, kind, operation, ok, inMove), Nothing)
       CaseEnded ph CaseClose {outcome, at, moves = ms} -> (ph, Nothing, Just (outcome, at, ms))
+
+-- ---------------------------------------------------------------------------
+-- A play decided a move at a time (zenbridge #2920): the chooser
+
+-- | 'send850', with a quantity its steps draw by a quantifier that says
+-- where it was written. 0 to 9 is what the draw produces; the quantifier's
+-- own test takes any number, as a kept case may hold one the draw no
+-- longer makes.
+send850q :: Platform -> DL (St s) ()
+send850q pf = move Move
+  { name = "send850", info = info "send850", picked = [], makes = [("orders", "850 arrives")]
+  , body = do
+      token <- freshM "po"
+      qty <- forAllWritten ["orders", "partner", "send850", "qty"] (object ["min" .= (0 :: Int), "max" .= (9 :: Int)]) (\q -> q >= 0 && q <= 9) (QC.choose (0, 9 :: Int)) (const True) (const [])
+      rush <- genValM (QC.arbitrary :: QC.Gen Bool) QC.shrink
+      pv <- sendStep pf "send850" (receiveNew pf) token
+      pure MoveBody {values = [SomeVal pv], labels = Set.fromList ([ "rush" | rush ] ++ [ "big" | qty > 5 ]), uses = Set.empty}
+  , tracks = M.singleton "orders" orders, judge, budget = 1 }
+
+scenarioQ :: Platform -> DL (St s) ()
+scenarioQ pf = anyMoves 6 [(3, send850q pf), (1, replace850 pf)]
+
+trailOf :: Text -> [Text]
+trailOf nm = ["orders", "partner", nm]
+
+-- | What a pause showed, as plain data: the move it is before, the case's
+-- own next move, each move the program allows with how many ways it may
+-- begin and the things its pick chose among, and whether the case may end.
+data Seen = Seen
+  { at :: Int
+  , own :: Maybe Text
+  , offered :: [(Text, Int, [Value])]
+  , ends :: Bool
+  , before :: Int
+  }
+  deriving (Eq, Show)
+
+pauseSeen :: Pause s () NoXState '[] -> Seen
+pauseSeen Pause {number, ahead, ways, mayEnd, soFar} = Seen
+  { at = number
+  , own = (\pl -> let PlannedMove {name} = plannedMove pl in name) <$> ahead
+  , offered = [ (name, length alternatives, nub [ from | alt <- alternatives, WayPick {placed = Just PickPlace {place = "thing" : _, from}} <- alt ]) | MoveWay {name, alternatives} <- ways ]
+  , ends = mayEnd
+  , before = length soFar
+  }
+
+-- | What a test answers at a pause: the case's own next move, the end of
+-- the case, or a move of its choosing (its name, which of its ways, the
+-- values held, the attempt).
+data Ask = AskOwn | AskEnd | AskMove Text (Maybe Int) [Hold] Int
+
+-- | A pause answered from a script, each pause noted; a script that has
+-- run out ends the case.
+asking :: IORef [Ask] -> IORef [Seen] -> Pause s () NoXState '[] -> IO (Decision (St s))
+asking script seen p@Pause {plan} = do
+  modifyIORef' seen (pauseSeen p :)
+  next <- atomicModifyIORef' script (\case { [] -> ([], AskEnd); a : rest -> (rest, a) })
+  case next of
+    AskOwn -> pure PlayAhead
+    AskEnd -> pure EndCase
+    AskMove nm alt hs att -> case plan Choice {move = Just (trailOf nm), alternative = alt, holds = hs, attempt = att} of
+      Right pl -> pure (Play pl)
+      Left why -> fail ("the test's own choice was refused: " <> T.unpack why)
+
+-- | A known case (none: nobody drew one) played on the step loop against
+-- the platform, each pause decided by the test: how the play is noted, and
+-- the case as it stood before each move played.
+chosenPlay :: Platform -> Int -> [CaseItem] -> (forall s. Pause s () NoXState '[] -> IO (Decision (St s))) -> IO ([ReplayRecord], [[CaseItem]])
+chosenPlay pf sd items decideIt = do
+  rec <- newRecorderFor "toy" "orders" []
+  told <- newIORef []
+  reify (model pf) $ \(ps :: Proxy s) ->
+    replayCasesChosen rec ps (runWebApis emptyApp) Stepper {seed = sd, decide = decideIt, playing = \_ its -> modifyIORef' told (its :)} (scenarioQ @s pf)
+      [CaseRecord {format = caseFormat, scenario = "toy", property = "orders", size = 30, items}]
+  RunTrace {replays} <- readRunTrace rec
+  (,) replays . reverse <$> readIORef told
+
+-- | 'chosenPlay' by a script.
+scripted :: Platform -> [CaseItem] -> [Ask] -> IO ([ReplayRecord], [[CaseItem]], [Seen])
+scripted pf items asks = do
+  script <- newIORef asks
+  seen <- newIORef []
+  (replays, told) <- chosenPlay pf 11 items (asking script seen)
+  (,,) replays told . reverse <$> readIORef seen
+
+-- | Cases the engine's whole replay plays against a platform, of the
+-- chooser's scenario.
+replayQ :: Platform -> [[CaseItem]] -> IO [ReplayRecord]
+replayQ pf cases = do
+  rec <- newRecorderFor "toy" "orders" []
+  reify (model pf) $ \(ps :: Proxy s) -> replayCasesDL rec ps (runWebApis emptyApp) (scenarioQ @s pf)
+    [ CaseRecord {format = caseFormat, scenario = "toy", property = "orders", size = 30, items} | items <- cases ]
+  RunTrace {replays} <- readRunTrace rec
+  pure replays
+
+-- | A property of the chooser's scenario run once on the step loop, each
+-- pause decided by the test: QuickCheck's word, the run's trace, and the
+-- case as it stood before each move played.
+chosenRun :: Platform -> (forall s. Pause s () NoXState '[] -> IO (Decision (St s))) -> IO (QC.Result, RunTrace, [[CaseItem]])
+chosenRun pf decideIt = do
+  rec <- newRecorderFor "toy" "orders" []
+  told <- newIORef []
+  res <- reify (model pf) $ \(ps :: Proxy s) ->
+    QC.quickCheckWithResult QC.stdArgs {QC.maxSuccess = 1, QC.chatty = False, QC.replay = Just (mkQCGen 7, 0), QC.maxDiscardRatio = 1}
+      (propDLChosen rec ps (runWebApis emptyApp) Stepper {seed = 11, decide = decideIt, playing = \_ its -> modifyIORef' told (its :)} (scenarioQ @s pf))
+  trace <- readRunTrace rec
+  (,,) res trace . reverse <$> readIORef told
+
+settledIn :: [CaseItem] -> [Text]
+settledIn its = [ fqn | ItemMove MoveRecord {kind = "settle", fqn} <- its ]
+
+picksOf :: [CaseItem] -> [(Maybe [Text], Value)]
+picksOf its = [ (written, value) | ItemPick PickRecord {written, value} <- its ]
+
+chosenPlays :: IO [Bool]
+chosenPlays = do
+  putStrLn "a play decided a move at a time (zenbridge #2920, the chooser):"
+  -- nobody draws the case: two orders, the second replaced, and the end
+  sound <- newPlatform False True
+  (playedS, toldS, seenS) <- scripted sound [] [AskMove "send850" Nothing [] 0, AskMove "send850" Nothing [] 0, AskMove "replace850" (Just 1) [] 0, AskEnd]
+  let lastS = case reverse toldS of { c : _ -> c; [] -> [] }
+  again <- newPlatform False True
+  replayedS <- replayQ again [lastS]
+  walked <- reify (model sound) $ \(_ :: Proxy s) ->
+    pure (either Left (\t -> Right (caseItemsOf t == lastS)) (replayTest webApiReplayHooks (unDynFormula (runDL initialAnnotatedState (scenarioQ @s sound)) 30) lastS))
+  -- on the buggy platform the replacement is not acknowledged
+  buggy <- newPlatform True True
+  (playedB, toldB, _) <- scripted buggy [] [AskMove "send850" Nothing [] 0, AskMove "replace850" (Just 0) [] 0, AskMove "send850" Nothing [] 0]
+  let lastB = case reverse toldB of { c : _ -> c; [] -> [] }
+  bugAgain <- newPlatform True True
+  replayedB <- replayQ bugAgain [lastB]
+  fixed <- newPlatform False True
+  replayedF <- replayQ fixed [lastB]
+  -- a person's values: worked out at the first pause, none of it played until one is chosen
+  probe <- newPlatform False True
+  found <- newIORef []
+  let probing :: forall s. Pause s () NoXState '[] -> IO (Decision (St s))
+      probing Pause {number, plan} = case number of
+        1 -> do
+          let ask hs att = plan Choice {move = Just (trailOf "send850"), alternative = Nothing, holds = hs, attempt = att}
+              shown = fmap (\pl -> let PlannedMove {values} = plannedMove pl in [ (index, value, (\PickPlace {place} -> place) <$> placed, redrawn) | ValueShown {index, pick = PickRecord {value}, placed, redrawn} <- values ])
+              itemsIn = fmap (\pl -> let PlannedMove {moveItems} = plannedMove pl in moveItems)
+              labelsAfter = fmap (\pl -> let PlannedMove {modelAfter = ApiState {prediction}} = plannedMove pl in [ Set.toList labels | Thing {labels} <- predictedThings prediction ])
+              freshOf = fmap (\pl -> let PlannedMove {freshValues} = plannedMove pl in freshValues)
+              drawnFrom = fmap (\pl -> let PlannedMove {values} = plannedMove pl in [ from | ValueShown {placed = Just PickPlace {from}} <- values ])
+              qtyPlace = Just (trailOf "send850" ++ ["qty"])
+              held7 = ask [Hold {index = 1, value = toJSON (7 :: Int), must = True}, Hold {index = 2, value = toJSON True, must = True}] 0
+              held2 = ask [Hold {index = 1, value = toJSON (2 :: Int), must = True}, Hold {index = 2, value = toJSON False, must = True}] 0
+              outside = ask [Hold {index = 1, value = toJSON (99 :: Int), must = True}] 0
+              soft = ask [Hold {index = 1, value = toJSON (99 :: Int), must = False}] 0
+              mistyped = ask [Hold {index = 1, value = toJSON ("seven" :: Text), must = True}] 0
+              noOrder = plan Choice {move = Just (trailOf "replace850"), alternative = Nothing, holds = [], attempt = 0}
+              attempts = [ itemsIn (ask [] a) | a <- [0 .. 19 :: Int] ]
+              leftOf = either Just (const Nothing)
+          let said what ok = (what, ok) :: (String, Bool)
+          writeIORef found
+            [ ("a move worked out twice at one pause, with the same attempt, is the same move", itemsIn (ask [] 0) == itemsIn (ask [] 0) && either (const False) (not . null) (itemsIn (ask [] 0)))
+            , ("another attempt draws again: " <> show (length (nub attempts)) <> " different moves in 20 attempts", length (nub attempts) > 1 && all (either (const False) (const True)) attempts)
+            , said ("each value is shown by its place among the move's draws and the rule that drew it: " <> show (shown (ask [] 0)))
+                (case shown (ask [] 0) of { Right [(1, _, pl, False), (2, _, Nothing, False)] -> pl == qtyPlace; _ -> False })
+            , said ("with what it is drawn from, as the scenario says it: " <> show (drawnFrom (ask [] 0))) (drawnFrom (ask [] 0) == Right [object ["min" .= (0 :: Int), "max" .= (9 :: Int)]])
+            , said ("the fresh value it will make is named, not made: " <> show (freshOf (ask [] 0))) (freshOf (ask [] 0) == Right ["po"])
+            , said ("values held are the move's values: " <> show (shown held7)) (shown held7 == Right [(1, toJSON (7 :: Int), qtyPlace, False), (2, toJSON True, Nothing, False)])
+            , said ("and they feed the prediction as drawn ones do (what the order is predicted to carry): " <> show (labelsAfter held7, labelsAfter held2)) (labelsAfter held7 == Right [["big", "rush"]] && labelsAfter held2 == Right [[]])
+            , said ("a value its draw could not have produced is refused, naming the draw: " <> show (leftOf outside)) (maybe False (\why -> "qty" `T.isInfixOf` why && "could have produced" `T.isInfixOf` why) (leftOf outside))
+            , said ("so is a value of another type: " <> show (leftOf mistyped)) (leftOf mistyped /= Nothing)
+            , said ("held without insisting, it is drawn again and the move says so: " <> show (shown soft))
+                (case shown soft of { Right ((1, v, _, True) : _) -> v `elem` map (toJSON :: Int -> Value) [0 .. 9]; _ -> False })
+            , said ("a move the program does not allow here is refused (no order to replace): " <> show (leftOf noOrder)) (leftOf noOrder /= Nothing)
+            ]
+          either (fail . T.unpack) (pure . Play) held7
+        2 -> do
+          -- an order stands acknowledged: both moves are allowed, by the weights the scenario gives them (3 to 1)
+          let names = [ nm | a <- [0 .. 199 :: Int], Right pl <- [plan Choice {move = Nothing, alternative = Nothing, holds = [], attempt = a}], let PlannedMove {name = nm} = plannedMove pl ]
+              sends = length (filter (== "send850") names)
+              replaces = length (filter (== "replace850") names)
+          modifyIORef' found (++ [ ("a move nobody names is drawn by the scenario's weights (3 to 1): " <> show sends <> " new orders, " <> show replaces <> " replacements in 200 attempts", sends + replaces == 200 && replaces >= 20 && sends > 2 * replaces) ])
+          pure EndCase
+        _ -> pure EndCase
+  (playedP, toldP) <- chosenPlay probe 11 [] probing
+  probes <- readIORef found
+  let lastP = case reverse toldP of { c : _ -> c; [] -> [] }
+      -- the case as kept, its quantity changed by hand to one the draw no longer makes
+      stale = [ case it of { ItemPick PickRecord {pickType, written = Just w} | w == trailOf "send850" ++ ["qty"] -> ItemPick PickRecord {pickType, value = toJSON (50 :: Int), written = Just w}; _ -> it } | it <- lastP ]
+  keptAgain <- newPlatform False True
+  replayedP <- replayQ keptAgain [lastP, stale]
+  -- a known case left part-way: its first move played as it has it, the second the test's own, and the end
+  known <- newPlatform False True
+  drawn <- reify (model known) $ \(_ :: Proxy s) -> do
+    let dl = unDynFormula (runDL initialAnnotatedState (scenarioQ @s known)) 30
+    ts <- QC.generate (QC.vectorOf 60 (generateDLTest dl 30))
+    pure [ its | t@(DLScript _) <- ts, let its = caseItemsOf t, length (settledIn its) >= 3 ]
+  let kept = case drawn of { c : _ -> c; [] -> [] }
+  (playedK, toldK, seenK) <- scripted known kept [AskOwn, AskMove "send850" Nothing [Hold {index = 1, value = toJSON (3 :: Int), must = True}] 0, AskEnd]
+  -- a known case played to its last move, and one move more
+  longer <- newPlatform False True
+  let two = takeMoves 2 kept
+  (playedL, toldL, seenL) <- scripted longer two [AskOwn, AskOwn, AskMove "send850" Nothing [] 0, AskOwn]
+  -- a property's own run: the case closed in the run's record as it was played
+  runB <- newPlatform True True
+  scriptB <- newIORef [AskMove "send850" Nothing [] 0, AskMove "replace850" (Just 0) [] 0]
+  seenRB <- newIORef []
+  (resB, RunTrace {cases = casesB, firstFailure = firstB, narrowed = narrowedB, narrowing = triesB}, toldRB) <- chosenRun runB (asking scriptB seenRB)
+  runS <- newPlatform False True
+  scriptS <- newIORef [AskMove "send850" Nothing [] 0, AskMove "send850" Nothing [] 0, AskEnd]
+  seenRS <- newIORef []
+  (resS, RunTrace {cases = casesS}, toldRS) <- chosenRun runS (asking scriptS seenRS)
+  let keptOf t = [ its | Just CaseTrace {replayable = Just CaseRecord {items = its}} <- [t] ]
+      outcomes rs = [ (replayOutcome, replayAt) | ReplayRecord {replayOutcome, replayAt} <- rs ]
+      stepsIn rs = concat [ map recordShape replaySteps | ReplayRecord {replaySteps} <- rs ]
+      failedAtB = [ (kind, operation) | ReplayRecord {replaySteps} <- playedB, StepRecord {ok = False, kind, operation} <- replaySteps ]
+  a <- sequence
+    [ check ("nobody drew the case: at the first pause the program allows a new order and no replacement, and the case may end: " <> show (take 1 seenS))
+        (case seenS of { Seen {at = 1, own = Nothing, offered = [("send850", 1, [])], ends = True, before = 0} : _ -> True; _ -> False })
+    , check ("with two orders acknowledged, a replacement may begin two ways, one for each order its pick chose among: " <> show (take 1 (drop 2 seenS)))
+        (case drop 2 seenS of { Seen {at = 3, offered = [("send850", 1, []), ("replace850", 2, [amongst])]} : _ -> amongst == object ["track" .= ("orders" :: Text), "stage" .= ("855 sent" :: Text), "things" .= [1, 2 :: Int]]; _ -> False })
+    , check ("three chosen moves and the end pass: " <> show (outcomes playedS)) (outcomes playedS == [(ReplayPassed, Nothing)] && length seenS == 4)
+    , check ("the play said its case before each move, the move in it: " <> show (map settledIn toldS)) (map settledIn toldS == [["send850"], ["send850", "send850"], ["send850", "send850", "replace850"]])
+    , check ("the case as played is one the engine's whole walk plays, item for item: " <> show walked) (walked == Right True)
+    , check "kept as a regression case, it replays as passed with every step's record the same" (outcomes replayedS == [(ReplayPassed, Nothing)] && stepsIn replayedS == stepsIn playedS && not (null (stepsIn playedS)))
+    , check ("on the buggy platform the chosen case fails at the replacement's settle step, and the move after it never plays: " <> show failedAtB)
+        (failedAtB == [(KindSettle, "replace850")] && map settledIn toldB == [["send850"], ["send850", "replace850"]])
+    , check "kept as played, it replays to the same failure at the same step, and passes once the platform is fixed"
+        (outcomes replayedB == outcomes playedB && map fst (outcomes playedB) == [ReplayFailed] && stepsIn replayedB == stepsIn playedB && map fst (outcomes replayedF) == [ReplayPassed])
+    ]
+  b <- mapM (uncurry check) probes
+  c <- sequence
+    [ check ("a person's values at the first pause: " <> show (length probes) <> " things held of them") (length probes == 12)
+    , check ("the move played with the values held: its case keeps the quantity by the rule that drew it: " <> show (picksOf lastP)) ((Just (trailOf "send850" ++ ["qty"]), toJSON (7 :: Int)) `elem` picksOf lastP && map fst (outcomes playedP) == [ReplayPassed])
+    , check ("that case replays, and so does one that keeps a quantity the draw no longer makes (the check is on a choice only): " <> show (outcomes replayedP)) (map fst (outcomes replayedP) == [ReplayPassed, ReplayPassed])
+    , check ("a known case of " <> show (length (settledIn kept)) <> " moves is offered move by move, its own next move first: " <> show [ (at, own) | Seen {at, own} <- seenK ])
+        (length (settledIn kept) >= 3 && [ (at, own) | Seen {at, own} <- take 2 seenK ] == zip [1, 2] (map Just (take 2 (settledIn kept))))
+    , check ("left at its second move, the play follows no case from there: " <> show (map settledIn toldK, [ own | Seen {own} <- drop 2 seenK ]))
+        (map settledIn toldK == [take 1 (settledIn kept), take 1 (settledIn kept) ++ ["send850"]] && [ own | Seen {own} <- drop 2 seenK ] == [Nothing] && map fst (outcomes playedK) == [ReplayPassed])
+    , check "what it played of the known case is the known case's, item for item, and the chosen move follows it"
+        (case toldK of { [one, both] -> one == take (length one) kept && take (length one) both == one && (Just (trailOf "send850" ++ ["qty"]), toJSON (3 :: Int)) `elem` picksOf (drop (length one) both); _ -> False })
+    , check ("a known case played to its last move has none of its own left, and a move chosen there plays on: " <> show ([ own | Seen {own} <- seenL ], map settledIn toldL))
+        ([ own | Seen {own} <- seenL ] == map Just (settledIn two) ++ [Nothing, Nothing] && map (length . settledIn) toldL == [1, 2, 3] && map fst (outcomes playedL) == [ReplayPassed])
+    , check ("a property run on the loop and decided by the test fails where the chosen case does: " <> show (length casesB) <> " case") (not (QC.isSuccess resB) && length casesB == 1 && null triesB)
+    , check "its record keeps the case as it was played (not the case the property drew), and that is the run's finding"
+        (keptOf firstB == take 1 (reverse toldRB) && not (null toldRB) && keptOf narrowedB == keptOf firstB && map settledIn (keptOf firstB) == [["send850", "replace850"]])
+    , check ("on a sound platform two chosen moves and the end close the case passed, its moves the chosen ones: " <> show [ moves | CaseSummary {moves} <- casesS ])
+        (QC.isSuccess resS && [ (moves, outcome) | CaseSummary {moves, outcome} <- casesS ] == [(["orders.partner.send850", "orders.partner.send850"], Passed)] && map settledIn toldRS == [["send850"], ["send850", "send850"]])
+    ]
+  pure (a ++ b ++ c)
+  where
+    -- a case's first moves, each from the picks before its begin step to its settle step
+    takeMoves :: Int -> [CaseItem] -> [CaseItem]
+    takeMoves k its = go k its
+      where
+        go 0 _ = []
+        go _ [] = []
+        go j (it : rest) = case it of
+          ItemMove MoveRecord {kind = "settle"} -> it : go (j - 1) rest
+          _ -> it : go j rest
 
 -- ---------------------------------------------------------------------------
 -- What a check's record says of its thing (zenbridge #2918, #2721)
