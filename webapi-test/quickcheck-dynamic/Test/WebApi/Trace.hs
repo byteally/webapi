@@ -28,10 +28,6 @@
 -- #2741, 'newRecorderTo'): each step once it is final ('StepEnded') and
 -- each case as it closes ('CaseEnded'), so a run can be followed while it
 -- plays instead of read at its end.
---
--- A recorder may also be told to wait before each of a scenario's moves
--- (zenbridge #2721, 'withBeforeMove'): a call that returns when the move
--- may play, so a case can be played one move at a time.
 module Test.WebApi.Trace
   ( -- * The records
     StepInfo (..)
@@ -69,10 +65,7 @@ module Test.WebApi.Trace
   , newRecorder
   , newRecorderFor
   , newRecorderTo
-    -- * Before a move
-  , MoveAhead (..)
-  , withBeforeMove
-  , moveAhead
+  , phaseNow
   , recordedProperty
   , readRunTrace
   , closeCut
@@ -499,16 +492,6 @@ data TraceEvent
   | CaseEnded Phase CaseClose
   deriving (Eq, Show)
 
--- | A scenario's move about to be played (zenbridge #2721): the play it is
--- in, its name, and where it was written. What a recorder's
--- 'withBeforeMove' is called with.
-data MoveAhead = MoveAhead
-  { phase :: Phase
-  , name :: Text
-  , info :: StepInfo
-  }
-  deriving (Eq, Show)
-
 -- ---------------------------------------------------------------------------
 -- JSON (snake_case, the names the plan runs' per-rule record uses where a
 -- field means the same)
@@ -693,8 +676,6 @@ data Recorder = Recorder
     -- ^ how many of the open case's steps the sink has been handed
   , replaying :: IORef (Maybe Int)
     -- ^ the regression case being replayed ('beginReplay'), its number
-  , beforeMove :: Maybe (MoveAhead -> IO ())
-    -- ^ called before each of a scenario's moves ('withBeforeMove')
   , allocMark :: IORef Int64
     -- ^ what the case's thread had allocated when the last step became
     -- final ("Test.WebApi.Budget".'allocatedSoFar')
@@ -773,40 +754,8 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
     }
   pure Recorder
     { current = cur, currentCase = curCase, gathered = g, declared = declaredLabels, origin = (scenarioHash, propertyName)
-    , sink = out, handed = handedRef, replaying = replayingRef, beforeMove = Nothing
+    , sink = out, handed = handedRef, replaying = replayingRef
     , allocMark = markRef, differing = differingRef }
-
--- | The recorder, with a call made before each of a scenario's moves
--- (zenbridge #2721): the move plays when the call returns, so a case can
--- be played one move at a time, each when something outside says so.
---
--- * It is called for every move of every play: a regression case
---   replayed, a generated case and a narrowing try alike ('MoveAhead'
---   says which).
--- * It is called on the thread that plays the case, before the move's
---   begin step is performed, with asynchronous exceptions as the case has
---   them: it may block for as long as it likes. Every step before the
---   move is final by then, and a recorder with a sink has handed it over.
--- * It answers nothing. A caller that wants the play to stop there cuts
---   the run, and a call that is blocked is interrupted as a move's settle
---   is ('closeCut' then closes the case at the last step it made).
--- * What it allocates is not counted against the case's or the move's
---   allocation budget ("Test.WebApi.Budget"): the wait is not the case's
---   work.
---
--- A recorder without one plays as it did.
-withBeforeMove :: (MoveAhead -> IO ()) -> Recorder -> Recorder
-withBeforeMove f rec = rec {beforeMove = Just f}
-
--- | A scenario's move is about to be played: the recorder's call before a
--- move, if it has one, made and waited for. The state model's @perform@
--- calls it as a move's begin step starts.
-moveAhead :: Recorder -> Text -> StepInfo -> IO ()
-moveAhead rec@Recorder {beforeMove} name info = forM_ beforeMove $ \f -> do
-  -- a step before the move that was never sealed is final now
-  handOver rec
-  phase <- phaseNow rec
-  f MoveAhead {phase, name, info}
 
 -- | The play the recorder is in: the regression case being replayed, else
 -- the narrowing try or the generated case its next close will number.

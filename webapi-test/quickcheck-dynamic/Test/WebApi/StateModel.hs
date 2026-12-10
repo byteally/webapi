@@ -151,7 +151,7 @@ module Test.WebApi.StateModel
   -- , liftApiDL
   ) where
 
-import Test.WebApi.Budget (moveBegins, unbudgeted)
+import Test.WebApi.Budget (moveBegins)
 import Test.WebApi
 import Test.QuickCheck.StateModel
 import Test.QuickCheck.DynamicLogic (DynLogicModel (..), DL, getModelStateDL, action, forAllNonVariableQ, withGenQ)
@@ -180,7 +180,7 @@ import qualified Data.Text.Encoding.Error as TE
 import Test.WebApi.Trace
   ( StepInfo (..), stepLabel, StepKind (..), Expectation (..), RequestRecord (..), FileRecord (..)
   , AnswerRecord (..), StageRecord (..), StepRecord (..), Recorder
-  , boundEvidence, withEvidence, plainCheck, moveAhead
+  , boundEvidence, withEvidence, plainCheck
   , pushStep, amendStep, sealStep, afterStep, markInconclusive, clipText, bodyText )
 import Test.WebApi.Prediction
 import Data.ByteString (ByteString)
@@ -1067,12 +1067,10 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
         MkWebApiAction (XAction xact) -> ReaderT $ \_ -> do
           res <- liftIO $ perform xActionState xact lkp
           pure $ first (XActionError . AnyXActionError) res
-        -- a recorder that waits before a move waits here, before anything
-        -- of the move has happened (zenbridge #2721); then the move's own
-        -- allocation budget starts ("Test.WebApi.Budget"), and so do the
-        -- steps its host is handed
-        MkWebApiAction (MoveBegin nm i) -> ReaderT $ \WebApiSessionsCxt {traceRecorder, openMove} ->
-          liftIO (forM_ traceRecorder (\rec -> unbudgeted (moveAhead rec nm i)) >> moveBegins >> writeIORef openMove (Just [])) >> pure (Right ())
+        -- a move's own allocation budget starts here ("Test.WebApi.Budget"),
+        -- and so do the steps its host is handed
+        MkWebApiAction (MoveBegin {}) -> ReaderT $ \WebApiSessionsCxt {openMove} ->
+          liftIO (moveBegins >> writeIORef openMove (Just [])) >> pure (Right ())
         MkWebApiAction (MoveSettle {}) -> pure (Right ())
 
   postcondition ss@(_, after) (MkWebApiAction act) lkp res = case act of

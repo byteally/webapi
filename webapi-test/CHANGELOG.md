@@ -1,5 +1,54 @@
 # Revision history for webapi-test
 
+## 0.9.0.0 -- 2026-12-10 (zenbridge #2920: a case played on the step loop)
+
+A case can be played one step at a time, and the play that waits before a
+move is built on that. Breaking: the recorder's call before a move
+(0.8.0.0) is removed, and quickcheck-dynamic is needed at 4.0.1.2 (the
+byteally fork with `runSteps` exported). A run that waited before no move
+plays as it did.
+
+* **`Test.WebApi.Stepwise`, new: the step loop.**
+  * The replay walk as a value: `Walk`, `walkStart`, `advanceItem`,
+    `walkTest`. `replayStepwise` is `Replay.replayTest` by `advanceItem`
+    alone, the items handed over one at a time. Where two ways on take the
+    same item both stay open (quickcheck-dynamic's `stepDLWitness` and
+    `stepDLStep`), so nothing is gone back on.
+  * A step is played as soon as the walk reaches it, on the state and the
+    environment the steps before it left (`runSteps` called with one
+    step).
+  * `replayCasesStepped` is `replayCasesDL` on the loop, and
+    `propDLStepped` is `propDLTraced` on it. Each takes a call made before
+    every move (`MoveNext -> IO ()`), with what the removed call
+    promised: on the case's thread, free to block, every earlier step
+    final and handed to the sink, nothing of the move begun, what it
+    allocates charged to no budget, a blocked call cut as a settle is.
+  * Both record as the plays they stand in for: the same steps, closes and
+    phases, and what `runActions` tabulates. `propDLStepped` draws with
+    `propDLTraced`'s generator, so the same case under the same seed and
+    size.
+* **A stepped play narrows nothing.** `propDLStepped` has no shrinker: a
+  case that fails is the run's finding as it was played, and the trace's
+  `narrowed` is that case. Before, a failing case played with the call
+  before a move started its narrowing tries, each one played up to its
+  first move.
+* **Removed (breaking):** `Trace.withBeforeMove`, `Trace.moveAhead` and
+  `Trace.MoveAhead` and the recorder's field behind them. The loop's call
+  is given a `Stepwise.MoveNext`, with the fields `MoveAhead` had. The
+  state model's `perform` no longer waits at a move's begin step.
+* `Trace.phaseNow` is exported: the play a recorder is in.
+* The `moves` suite: the section for the call before a move is replaced by
+  three, 34 checks. The walk an item at a time against the whole walk
+  (600 tests drawn anew each run, every prefix of each, a case whose move
+  is gone); a regression case played both ways (ends, step records, the
+  calls and what the platform held at each, over 60 drawn cases on a
+  sound and on a buggy platform, and a case the program no longer plays);
+  and a property's drawn cases on the loop (the run a call that returns
+  at once gives is the whole run's, event for event; the failing case is
+  the whole run's, not narrowed; the calls, the cut, the budget).
+  `heavyWork` is no longer inlined: floated out at a constant call, its
+  second measure read nothing allocated.
+
 ## 0.8.0.0 -- 2026-12-02 (zenbridge #2721: a call before each move; #2918: a track names its things)
 
 Three additions for a case played one move at a time, none of which names

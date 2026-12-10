@@ -85,7 +85,7 @@ moveBegins = do
     atomicModifyIORef' armedThreads (\m -> (M.insert tid Armed {budget = b, caseLeft = left, setTo = next, spent = spent + (setTo - now)} m, ()))
 
 -- | An action that is not the case's work, on the thread that plays it
--- (zenbridge #2721: the wait before a move, "Test.WebApi.Trace".'withBeforeMove'):
+-- (zenbridge #2721, #2920: the wait before a move, "Test.WebApi.Stepwise".'MoveNext'):
 -- what it allocates is counted against no budget. The limit is lifted
 -- while it runs and the counter is put back as it was, however it ends.
 -- A thread playing no budgeted case: the action as it is.
