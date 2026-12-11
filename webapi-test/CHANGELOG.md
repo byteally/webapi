@@ -1,5 +1,158 @@
 # Revision history for webapi-test
 
+## 0.10.0.0 -- 2026-12-10 (zenbridge #2920: a play decided a move at a time)
+
+On 0.9.0.0's step loop. Nothing a run that plays its cases whole does
+changes; a kept case reads and replays as before.
+
+* **A play on the step loop may be decided before each move**
+  (`Test.WebApi.Stepwise`): `propDLChosen` and `replayCasesChosen` take a
+  `Stepper`, asked at every pause with a `Pause` and answering a
+  `Decision`. `propDLStepped` and `replayCasesStepped` are those two with
+  a stepper that only waits (`waiting`), their behaviour as it was.
+  * A `Pause` carries the case's own next move while the play follows a
+    case (`ahead`), the moves the program allows from here (`ways`: each
+    with the weight its branch carries and every way it may begin, one for
+    each thing a move's pick may take), whether the case may end
+    (`mayEnd`), whether the play still follows a case (`following`), the
+    model and the values bound so far, the case as played so far, and
+    `plan`.
+  * `plan` works a move out and plays none of it: the program is walked
+    through the move on the model alone, each value drawn. A `Choice`
+    names the move (none: one drawn by the program's weights), which way
+    it begins (none: one drawn), the values held for its draws and an
+    attempt number. The same seed, pause and attempt give the same move.
+  * A `Planned` move shows its values by their place among the move's
+    draws and the rule that drew each, the fresh values it will make (by
+    label, not made), the move as a case keeps it, and the model once it
+    has settled as predicted.
+  * A value held (`Hold`) must be one its draw could have produced when
+    `must` is set, and the move is refused naming the draw; otherwise a
+    value that does not fit is drawn again and the move says so.
+  * A `Decision`: the case's own next move plays (a known case with none
+    left ends); another move plays, and the play follows no case from
+    there; or the case ends (what the program writes after its moves still
+    plays).
+  * The stepper's `playing` is told the case with the move about to play
+    in it (the move's number, the case's size, its items), before any of
+    the move is performed.
+* **A pick may say where it was written** (`Test.WebApi.Case.Written`,
+  `Test.WebApi.Moves.forAllWritten`): the trail of the rule that draws it,
+  what it is drawn from (the words of the layer that wrote the draw), and
+  whether a value is one the draw could have produced. A case keeps it as
+  the plain pick it stands for, under the same type word, with its place
+  beside it (`"at"`, absent from a case kept before). The generator and
+  the narrowing are `forAllNonVariableQ`'s: the same value under the same
+  seed.
+* `Test.WebApi.Moves.pickAt` draws its thing by such a pick:
+  `["thing", track, stage]`, drawn from the things it chose among, by id.
+* **A case played on the step loop is kept as played**
+  (`Test.WebApi.Trace.caseAsPlayed`). A drawn case that fails on the loop
+  is in the trace as far as the move it failed in, not with the moves the
+  property drew after it; replayed, it fails at the same step.
+* The `moves` suite gains a group of 30 checks (148 in all): a case nobody
+  drew, chosen a move at a time and kept; the same on a platform that does
+  not acknowledge a replacement; a person's values (held, refused, drawn
+  again), the fresh value named, the prediction fed; a draw by the
+  scenario's weights; a known case left part-way, and one played past its
+  last move; a property's run closing the case in its record as played.
+
+## 0.9.0.0 -- 2026-12-10 (zenbridge #2920: a case played on the step loop)
+
+A case can be played one step at a time, and the play that waits before a
+move is built on that. Breaking: the recorder's call before a move
+(0.8.0.0) is removed, and quickcheck-dynamic is needed at 4.0.1.2 (the
+byteally fork with `runSteps` exported). A run that waited before no move
+plays as it did.
+
+* **`Test.WebApi.Stepwise`, new: the step loop.**
+  * The replay walk as a value: `Walk`, `walkStart`, `advanceItem`,
+    `walkTest`. `replayStepwise` is `Replay.replayTest` by `advanceItem`
+    alone, the items handed over one at a time. Where two ways on take the
+    same item both stay open (quickcheck-dynamic's `stepDLWitness` and
+    `stepDLStep`), so nothing is gone back on.
+  * A step is played as soon as the walk reaches it, on the state and the
+    environment the steps before it left (`runSteps` called with one
+    step).
+  * `replayCasesStepped` is `replayCasesDL` on the loop, and
+    `propDLStepped` is `propDLTraced` on it. Each takes a call made before
+    every move (`MoveNext -> IO ()`), with what the removed call
+    promised: on the case's thread, free to block, every earlier step
+    final and handed to the sink, nothing of the move begun, what it
+    allocates charged to no budget, a blocked call cut as a settle is.
+  * Both record as the plays they stand in for: the same steps, closes and
+    phases, and what `runActions` tabulates. `propDLStepped` draws with
+    `propDLTraced`'s generator, so the same case under the same seed and
+    size.
+* **A stepped play narrows nothing.** `propDLStepped` has no shrinker: a
+  case that fails is the run's finding as it was played, and the trace's
+  `narrowed` is that case. Before, a failing case played with the call
+  before a move started its narrowing tries, each one played up to its
+  first move.
+* **Removed (breaking):** `Trace.withBeforeMove`, `Trace.moveAhead` and
+  `Trace.MoveAhead` and the recorder's field behind them. The loop's call
+  is given a `Stepwise.MoveNext`, with the fields `MoveAhead` had. The
+  state model's `perform` no longer waits at a move's begin step.
+* `Trace.phaseNow` is exported: the play a recorder is in.
+* The `moves` suite: the section for the call before a move is replaced by
+  three, 34 checks. The walk an item at a time against the whole walk
+  (600 tests drawn anew each run, every prefix of each, a case whose move
+  is gone); a regression case played both ways (ends, step records, the
+  calls and what the platform held at each, over 60 drawn cases on a
+  sound and on a buggy platform, and a case the program no longer plays);
+  and a property's drawn cases on the loop (the run a call that returns
+  at once gives is the whole run's, event for event; the failing case is
+  the whole run's, not narrowed; the calls, the cut, the budget).
+  `heavyWork` is no longer inlined: floated out at a constant call, its
+  second measure read nothing allocated.
+
+## 0.8.0.0 -- 2026-12-02 (zenbridge #2721: a call before each move; #2918: a track names its things)
+
+Three additions for a case played one move at a time, none of which names
+a host's own ideas. A run that uses none of them plays as it did. Two are
+breaking for a consumer that writes the constructors: `CheckRecord` and
+`Judge` each gain fields.
+
+* **A recorder may wait before each of a scenario's moves**
+  (`withBeforeMove :: (MoveAhead -> IO ()) -> Recorder -> Recorder`): the
+  move plays when the call returns.
+  * It is called for every move of every play, a regression case replayed,
+    a generated case and a narrowing try alike. `MoveAhead` carries the
+    play (`phase`), the move's `name` and where it was written (`info`).
+  * It is called on the thread that plays the case, before the move's
+    begin step is performed and with asynchronous exceptions as the case
+    has them, so it may block for as long as it likes. Every step before
+    the move is final by then: a recorder with a sink has handed it over,
+    and nothing of the move has been.
+  * It answers nothing. A caller that wants the play to stop there cuts
+    the run: a blocked call is interrupted as a move's settle is, and
+    `closeCut` closes the case at the last step of the move before.
+  * What it allocates is charged to no budget (`Budget.unbudgeted`, new:
+    the limit lifted while an action runs, the counter put back after).
+    A person's wait is not the case's work.
+  * The state model's `perform` makes the call (`moveAhead`), as a move's
+    begin step starts. A recorder without one costs a `Maybe` per move.
+* **A check's record says what a comparison compared.** `CheckRecord`
+  gains `expected` and `observed` (breaking: new fields; `"expected"` and
+  `"observed"` in its JSON, null when absent). A stage check fills them
+  with the stage the thing was predicted at and the stage it was observed
+  at, whether or not they agree: until now both were only in `why`'s
+  text, and only when they differed. Neither is given when the stage
+  could not be read, nor on a check that compares nothing.
+* **A track names its things** (zenbridge #2918). `Judge` gains `nameOf`
+  (breaking: a new field), a `NameOf` by track: a name a person knows the
+  thing by, read off the thing once its values are known. `CheckRecord`
+  gains `name` (`"name"` in its JSON): every check about a thing carries
+  it beside `subject`, which stays the engine's own name (`orders #1`),
+  the same through a case. A track with no `NameOf`, or a name that
+  cannot be worked out, leaves it out.
+* `plainCheck name result` builds the record of a check about no thing
+  that compares nothing, so a field added later breaks no caller.
+* The `moves` suite gains two sections, 17 checks: the call before a move
+  (once per move in each kind of play, the sink's state at each call, a
+  call that never returns cut from outside, the budget) and the record's
+  new fields.
+
 ## 0.7.1.0 -- 2026-12-03 (zenbridge #2923: narrowing keeps the failure it started from; a step says what it allocated)
 
 Two additions to a run's trace. A `StepRecord` and a `RunTrace` gain a field
