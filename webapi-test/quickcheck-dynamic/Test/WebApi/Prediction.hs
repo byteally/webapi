@@ -36,6 +36,7 @@ module Test.WebApi.Prediction
   , Judge (..)
   , noJudge
   , StageOf (..)
+  , NameOf (..)
   , ThingCheck (..)
   , PredictionCheck (..)
   , SomeObservation (..)
@@ -176,6 +177,12 @@ data MoveEnd = MoveEnd
 -- | The stage a thing is observed at.
 newtype StageOf obs = StageOf (LookUp -> obs -> Thing -> Either Text Text)
 
+-- | How a track names a thing (zenbridge #2918): a name a person knows it
+-- by (@PO 5120@), read off the thing alone once its values are known.
+-- 'Left' when it cannot be worked out: the thing then goes by the
+-- engine's own name alone ('thingSubject').
+newtype NameOf = NameOf (LookUp -> Thing -> Either Text Text)
+
 -- | A check of one thing against the observation, seeing the prediction.
 newtype ThingCheck obs = ThingCheck (LookUp -> Prediction -> Thing -> obs -> Either Text ())
 
@@ -186,11 +193,14 @@ newtype PredictionCheck obs = PredictionCheck (LookUp -> Prediction -> obs -> Ei
 -- makes (its type is the layer above's: the host's observation is cast to
 -- it). After every move, for every thing: its observed stage equals the
 -- predicted one, then the checks at that stage; the checks after the move
--- for the things it touched; the checks across things.
+-- for the things it touched; the checks across things. A check about a
+-- thing carries the thing's name, where its track gives one.
 data Judge where
   Judge :: Typeable obs =>
     { stageOf :: M.Map Text (StageOf obs)
       -- ^ by track; a track with none is not observed
+    , nameOf :: M.Map Text NameOf
+      -- ^ by track; a track with none names nothing
     , atStage :: [(Text, (Text, Text), ThingCheck obs)]
       -- ^ name, (track, stage)
     , afterMove :: [(Text, Text, ThingCheck obs)]
@@ -200,7 +210,7 @@ data Judge where
 
 -- | Nothing to judge.
 noJudge :: Judge
-noJudge = Judge {stageOf = M.empty @Text @(StageOf ()), atStage = [], afterMove = [], always = []}
+noJudge = Judge {stageOf = M.empty @Text @(StageOf ()), nameOf = M.empty, atStage = [], afterMove = [], always = []}
 
 -- | What the host observed, whatever its type.
 data SomeObservation where

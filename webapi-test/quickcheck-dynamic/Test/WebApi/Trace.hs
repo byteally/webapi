@@ -38,6 +38,7 @@ module Test.WebApi.Trace
   , FileRecord (..)
   , AnswerRecord (..)
   , CheckRecord (..)
+  , plainCheck
   , Evidence (..)
   , boundEvidence
   , evidenceLimit
@@ -64,11 +65,13 @@ module Test.WebApi.Trace
   , newRecorder
   , newRecorderFor
   , newRecorderTo
+  , phaseNow
   , recordedProperty
   , readRunTrace
   , closeCut
   , beginCase
   , beginCaseWith
+  , caseAsPlayed
   , beginReplay
   , takeSteps
   , noteReplay
@@ -193,9 +196,28 @@ data CheckRecord = CheckRecord
   , held :: Bool
   , why :: Maybe Text
   , subject :: Maybe Text
-    -- ^ the thing a scenario's check was about (@orders #2@)
+    -- ^ the thing a scenario's check was about, by its track and its place
+    -- among the things its case made (@orders #2@): the engine's own name
+    -- for it, the same on every check of the thing in its case
+  , name :: Maybe Text
+    -- ^ the thing as its track names it (zenbridge #2918, @PO 5120@): none
+    -- when its track names nothing, or its name could not be worked out
+  , expected :: Maybe Text
+    -- ^ what a check that compares two values expected (zenbridge #2721):
+    -- a stage check's is the stage the thing was predicted at
+  , observed :: Maybe Text
+    -- ^ and what it found: a stage check's is the stage the thing was
+    -- observed at. Both are given whether or not they agree, and neither
+    -- on a check that compares nothing or whose value could not be read
   }
   deriving (Eq, Show)
+
+-- | A check about no thing, that compares nothing: its name and whether
+-- it held ('Left' says why not).
+plainCheck :: Text -> Either Text () -> CheckRecord
+plainCheck check r = CheckRecord
+  { check, held = either (const False) (const True) r, why = either Just (const Nothing) r
+  , subject = Nothing, name = Nothing, expected = Nothing, observed = Nothing }
 
 -- | Something a host noted about a move (zenbridge #2715): a fact that
 -- explains what happened and changes no outcome. The engine names no
@@ -505,7 +527,9 @@ instance ToJSON AnswerRecord where
     [ "http_status" .= httpStatus, "body" .= body, "value" .= value, "failure" .= failure ]
 
 instance ToJSON CheckRecord where
-  toJSON CheckRecord {..} = object ["check" .= check, "held" .= held, "why" .= why, "subject" .= subject]
+  toJSON CheckRecord {..} = object
+    [ "check" .= check, "held" .= held, "why" .= why, "subject" .= subject
+    , "name" .= name, "expected" .= expected, "observed" .= observed ]
 
 instance ToJSON Evidence where
   toJSON Evidence {..} = object ["kind" .= kind, "what" .= what, "detail" .= detail]
@@ -731,7 +755,8 @@ newRecorderWith out scenarioHash propertyName declaredLabels = do
     }
   pure Recorder
     { current = cur, currentCase = curCase, gathered = g, declared = declaredLabels, origin = (scenarioHash, propertyName)
-    , sink = out, handed = handedRef, replaying = replayingRef, allocMark = markRef, differing = differingRef }
+    , sink = out, handed = handedRef, replaying = replayingRef
+    , allocMark = markRef, differing = differingRef }
 
 -- | The play the recorder is in: the regression case being replayed, else
 -- the narrowing try or the generated case its next close will number.
@@ -801,6 +826,13 @@ beginReplay Recorder {replaying} k = writeIORef replaying (Just k)
 -- | A case starts, and this is how a regression case would keep it.
 beginCaseWith :: Recorder -> Maybe (Int, [CaseItem]) -> IO ()
 beginCaseWith rec@Recorder {currentCase} c = beginCase rec >> writeIORef currentCase c
+
+-- | The open case as a regression case would keep it, said again while it
+-- plays (zenbridge #2920): a case played one move at a time is not known
+-- whole when it begins, so the play says what it is before each move. The
+-- case's close keeps the last one said.
+caseAsPlayed :: Recorder -> Int -> [CaseItem] -> IO ()
+caseAsPlayed Recorder {currentCase} size items = writeIORef currentCase (Just (size, items))
 
 -- | The steps played so far, taken (a replay's, which the runner closes
 -- itself).

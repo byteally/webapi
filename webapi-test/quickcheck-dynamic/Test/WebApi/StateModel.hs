@@ -180,7 +180,7 @@ import qualified Data.Text.Encoding.Error as TE
 import Test.WebApi.Trace
   ( StepInfo (..), stepLabel, StepKind (..), Expectation (..), RequestRecord (..), FileRecord (..)
   , AnswerRecord (..), StageRecord (..), StepRecord (..), Recorder
-  , boundEvidence, withEvidence
+  , boundEvidence, withEvidence, plainCheck
   , pushStep, amendStep, sealStep, afterStep, markInconclusive, clipText, bodyText )
 import Test.WebApi.Prediction
 import Data.ByteString (ByteString)
@@ -1111,7 +1111,7 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
             Left why -> pure (traceRecorder, Left why)
             Right obs -> do
               let judged = judgeMove lkp me ss obs
-                    ++ [ CheckRecord {check = nm, held = isRight r, why = either Just (const Nothing) r, subject = Nothing} | (nm, r) <- hostChecks obs ]
+                    ++ [ plainCheck nm r | (nm, r) <- hostChecks obs ]
               said <- verdict played obs judged
               pure (traceRecorder, Right (judged, said))
         case word of
@@ -1150,7 +1150,7 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
         case resolveRequest placeholders {freshOf = freshLookup toks} lkp creq of
           Left why -> do
             counterexamplePost ("  postcondition failed: " ++ T.unpack why)
-            pure (False, [CheckRecord {check = "request", held = False, why = Just why, subject = Nothing}], [], SomeLookUp (extendLookUp lkp x))
+            pure (False, [plainCheck "request" (Left why)], [], SomeLookUp (extendLookUp lkp x))
           Right req -> do
             let
               results = [ (nm, f ss lkp req x) | (nm, StepCheck f) <- apiChecks ]
@@ -1160,7 +1160,7 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
             forM_ heldLabels $ \l -> monitorPost (QC.classify True (T.unpack l))
             pure
               ( all (isRight . snd) results
-              , [ CheckRecord {check = nm, held = isRight r, why = either Just (const Nothing) r, subject = Nothing} | (nm, r) <- results ]
+              , [ plainCheck nm r | (nm, r) <- results ]
               , heldLabels
               , SomeLookUp (extendLookUp lkp x)
               )
@@ -1400,11 +1400,11 @@ callRecord lkp creq i expectation res stageBefore = do
 callChecks :: Expectation -> Either ErrorState res -> [CheckRecord]
 callChecks expectation = \case
   Right _ -> [statusHeld]
-  Left (ResultError (MkResultError e)) -> [statusHeld, CheckRecord {check = "result", held = False, why = Just e, subject = Nothing}]
-  Left (InputNotSetError fld) -> [CheckRecord {check = "request", held = False, why = Just (fld <> " is not set"), subject = Nothing}]
-  Left err -> [CheckRecord {check = "status", held = False, why = Just (statusWhy err), subject = Nothing}]
+  Left (ResultError (MkResultError e)) -> [statusHeld, plainCheck "result" (Left e)]
+  Left (InputNotSetError fld) -> [plainCheck "request" (Left (fld <> " is not set"))]
+  Left err -> [plainCheck "status" (Left (statusWhy err))]
   where
-    statusHeld = CheckRecord {check = "status", held = True, why = Nothing, subject = Nothing}
+    statusHeld = plainCheck "status" (Right ())
     code st = T.pack (show (H.statusCode st))
     expected = case expectation of
       GoesThrough -> "it to go through"
@@ -1541,13 +1541,16 @@ settleNextState MoveEnd {name, picked, makes, labels, tracks} st0 =
 -- | A move's end judged: for every thing, its observed stage against the
 -- predicted one and the checks at that stage; the checks after this move,
 -- for the things it touched; the checks across things. Each record names
--- the check and the thing (the step is the move's).
+-- the check and the thing (the step is the move's): the thing by the
+-- engine's own name for it and, where its track names its things, by that
+-- name too. A stage check's record carries the two stages it compared,
+-- whether or not they agree.
 judgeMove :: LookUp -> MoveEnd -> (ApiState s c xstate apps, ApiState s c xstate apps) -> SomeObservation -> [CheckRecord]
-judgeMove lkp MoveEnd {name, picked, judge = Judge {stageOf, atStage, afterMove, always}} (before, after) (SomeObservation o0) =
+judgeMove lkp MoveEnd {name, picked, judge = Judge {stageOf, nameOf, atStage, afterMove, always}} (before, after) (SomeObservation o0) =
   case cast o0 of
     Nothing
       | nothingToJudge -> []
-      | otherwise -> [CheckRecord {check = "observation", held = False, subject = Nothing, why = Just ("the host observed a " <> T.pack (show (typeOf o0)) <> ", which the property's checks do not read")}]
+      | otherwise -> [plainCheck "observation" (Left ("the host observed a " <> T.pack (show (typeOf o0)) <> ", which the property's checks do not read"))]
     Just o -> stageChecks o ++ atChecks o ++ afterChecks o ++ alwaysChecks o
   where
     nothingToJudge = M.null stageOf && null atStage && null afterMove && null always
@@ -1555,18 +1558,29 @@ judgeMove lkp MoveEnd {name, picked, judge = Judge {stageOf, atStage, afterMove,
     Prediction {nextThing = madeFrom} = let ApiState {prediction} = before in prediction
     everything = predictedThings p
     touchedIds = Set.fromList ([ tid | (tid, _, _) <- picked ] ++ map ThingId [madeFrom .. madeUpTo - 1])
-    record nm t r = CheckRecord {check = nm, held = isRight r, why = either Just (const Nothing) r, subject = thingSubject <$> t}
+    record nm t r = (plainCheck nm r) {subject = thingSubject <$> t, name = t >>= named}
+    -- a thing as its track names it; none when the track names nothing or
+    -- the name cannot be worked out
+    named t@Thing {track} = case M.lookup track nameOf of
+      Just (NameOf f) -> either (const Nothing) Just (guardedText (f lkp t))
+      Nothing -> Nothing
     guarded :: Either Text () -> Either Text ()
     guarded r = unsafePerformIO $ either (\(e :: SomeException) -> Left ("the check could not be judged: " <> T.pack (show e))) id <$> try (evaluate (forcedE r))
     forcedE r = case r of
       Left w -> T.length w `seq` r
       Right () -> r
+    guardedText :: Either Text Text -> Either Text Text
+    guardedText r = unsafePerformIO $ either (\(e :: SomeException) -> Left ("the check could not be judged: " <> T.pack (show e))) id <$> try (evaluate (either T.length T.length r `seq` r))
+    -- the stage read once: the record carries both stages when it could be
     stageChecks o =
-      [ record "stage" (Just t) $ guarded $ case f lkp o t of
-          Right seen | seen == stage -> Right ()
-                     | otherwise -> Left ("predicted at " <> stage <> ", observed at " <> seen)
-          Left why -> Left why
-      | t@Thing {track, stage} <- everything, Just (StageOf f) <- [M.lookup track stageOf] ]
+      [ (record "stage" (Just t) held') {expected = stage <$ seenMay, observed = seenMay}
+      | t@Thing {track, stage} <- everything, Just (StageOf f) <- [M.lookup track stageOf]
+      , let seenE = guardedText (f lkp o t)
+            seenMay = either (const Nothing) Just seenE
+            held' = case seenE of
+              Right seen | seen == stage -> Right ()
+                         | otherwise -> Left ("predicted at " <> stage <> ", observed at " <> seen)
+              Left why -> Left why ]
     atChecks o =
       [ record nm (Just t) (guarded (f lkp p t o))
       | (nm, (tr, sg), ThingCheck f) <- atStage, t <- thingsAt tr sg p ]
