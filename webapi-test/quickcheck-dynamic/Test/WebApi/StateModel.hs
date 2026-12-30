@@ -162,6 +162,7 @@ import System.IO (openBinaryTempFile, hClose)
 import Control.Monad (forM, unless)
 import qualified Data.ByteString.Lazy.Char8 as LBC
 import Data.Char (toLower)
+import Data.Containers.ListUtils (nubOrd)
 import Data.List (intercalate, isInfixOf)
 import qualified Data.CaseInsensitive as CI
 import Test.WebApi.Val
@@ -1092,7 +1093,9 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
         sealStep r
       pure held
     where
-      -- a move's end. The host observes; what cannot be observed is
+      -- a move's end. The property's judge says what it needs read for
+      -- the case's things ('Judge', its @asks@), and the host observes,
+      -- handed that; what cannot be asked or observed is
       -- inconclusive, as a move that does not settle is, and no check
       -- runs. Then every thing is held against the observation and the
       -- host's own checks run, and the host has its word on the move
@@ -1107,13 +1110,16 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
         -- the move as its settle was handed it; the move is over
         (rec, word) <- lift $ ReaderT $ \WebApiSessionsCxt {traceRecorder, openMove} -> do
           played <- liftIO (movePlayed name info openMove <* writeIORef openMove Nothing)
-          observe played >>= \case
-            Left why -> pure (traceRecorder, Left why)
-            Right obs -> do
-              let judged = judgeMove lkp me ss obs
-                    ++ [ plainCheck nm r | (nm, r) <- hostChecks obs ]
-              said <- verdict played obs judged
-              pure (traceRecorder, Right (judged, said))
+          asked <- liftIO (moveAsk lkp me ss)
+          case asked of
+            Left why -> pure (traceRecorder, Left ("what the checks read could not be asked: " <> why))
+            Right wanted -> observe played wanted >>= \case
+              Left why -> pure (traceRecorder, Left why)
+              Right obs -> do
+                let judged = judgeMove lkp me ss obs
+                      ++ [ plainCheck nm r | (nm, r) <- hostChecks obs ]
+                said <- verdict played obs judged
+                pure (traceRecorder, Right (judged, said))
         case word of
           Left why -> lift $ liftIO $ do
             forM_ rec $ \r -> amendStep r (markInconclusive ("nothing could be observed: " <> why)) >> sealStep r
@@ -1538,15 +1544,42 @@ settleNextState MoveEnd {name, picked, makes, labels, tracks} st0 =
     thingsOf st = let Prediction {things} = predictionOf st in things
     setPrediction p ApiState {..} = ApiState {prediction = p, ..}
 
+-- | The things a move made or picked: those it picked, and every thing
+-- the case made between the state before the move and the state after.
+touchedBy :: MoveEnd -> (ApiState s c xstate apps, ApiState s c xstate apps) -> Set.Set ThingId
+touchedBy MoveEnd {picked} (before, after) =
+  Set.fromList ([ tid | (tid, _, _) <- picked ] ++ map ThingId [madeFrom .. madeUpTo - 1])
+  where
+    Prediction {nextThing = madeUpTo} = let ApiState {prediction} = after in prediction
+    Prediction {nextThing = madeFrom} = let ApiState {prediction} = before in prediction
+
+-- | What a move's judge asks the host to read (zenbridge #2757): made from
+-- the move's name, the case's things as they stand after the move, and those the move made
+-- or picked. A value the ask needs that cannot be worked out is a reason
+-- ('Left'), never an exception out of the step: the move is then
+-- inconclusive, as it is when nothing can be observed.
+moveAsk :: LookUp -> MoveEnd -> (ApiState s c xstate apps, ApiState s c xstate apps) -> IO (Either Text SomeAsk)
+moveAsk lkp me@MoveEnd {name, judge = Judge {asks = askFor}} ss@(_, after) =
+  either (\(e :: SomeException) -> Left (T.pack (show e))) id
+    <$> try (evaluate (forcedAsk (SomeAsk <$> askFor lkp Judged {move = name, prediction = p, touched = touchedBy me ss})))
+  where
+    p = let ApiState {prediction} = after in prediction
+    forcedAsk r = case r of
+      Left w -> T.length w `seq` r
+      Right (SomeAsk a) -> a `seq` r
+
 -- | A move's end judged: for every thing, its observed stage against the
 -- predicted one and the checks at that stage; the checks after this move,
 -- for the things it touched; the checks across things. Each record names
 -- the check and the thing (the step is the move's): the thing by the
 -- engine's own name for it and, where its track names its things, by that
 -- name too. A stage check's record carries the two stages it compared,
--- whether or not they agree.
+-- whether or not they agree. Each record carries what its check rests on
+-- (the judge's @stageReads@ and @checkReads@): a check at a stage, or
+-- after a move, was reached through its thing's stage, so it rests on the
+-- stage's reads and its own.
 judgeMove :: LookUp -> MoveEnd -> (ApiState s c xstate apps, ApiState s c xstate apps) -> SomeObservation -> [CheckRecord]
-judgeMove lkp MoveEnd {name, picked, judge = Judge {stageOf, nameOf, atStage, afterMove, always}} (before, after) (SomeObservation o0) =
+judgeMove lkp me@MoveEnd {name, judge = Judge {stageOf, nameOf, atStage, afterMove, always, stageReads, checkReads}} ss@(_, after) (SomeObservation o0) =
   case cast o0 of
     Nothing
       | nothingToJudge -> []
@@ -1554,11 +1587,18 @@ judgeMove lkp MoveEnd {name, picked, judge = Judge {stageOf, nameOf, atStage, af
     Just o -> stageChecks o ++ atChecks o ++ afterChecks o ++ alwaysChecks o
   where
     nothingToJudge = M.null stageOf && null atStage && null afterMove && null always
-    p@Prediction {nextThing = madeUpTo} = let ApiState {prediction} = after in prediction
-    Prediction {nextThing = madeFrom} = let ApiState {prediction} = before in prediction
+    p = let ApiState {prediction} = after in prediction
     everything = predictedThings p
-    touchedIds = Set.fromList ([ tid | (tid, _, _) <- picked ] ++ map ThingId [madeFrom .. madeUpTo - 1])
-    record nm t r = (plainCheck nm r) {subject = thingSubject <$> t, name = t >>= named}
+    touchedIds = touchedBy me ss
+    record nm t r = (plainCheck nm r) {subject = thingSubject <$> t, name = t >>= named, restsOn = readsOf nm t}
+    -- what a check rests on: a thing's stage rests on its track's reads; a
+    -- check about a thing on those and its own; a check across things on
+    -- its own
+    readsOf nm t = case t of
+      Just Thing {track}
+        | nm == "stage" -> M.findWithDefault [] track stageReads
+        | otherwise -> nubOrd (M.findWithDefault [] track stageReads ++ M.findWithDefault [] nm checkReads)
+      Nothing -> M.findWithDefault [] nm checkReads
     -- a thing as its track names it; none when the track names nothing or
     -- the name cannot be worked out
     named t@Thing {track} = case M.lookup track nameOf of

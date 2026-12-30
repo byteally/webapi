@@ -10,8 +10,9 @@
 -- acknowledge a replacement (BEG01 05), as zenbridge #2698 did not.
 --
 -- Two moves: @send850@ makes an order with a fresh PO, @replace850@ picks
--- an acknowledged order and sends its replacement. The host observes the
--- platform's documents; the track's @stageOf@ reads an order's stage off
+-- an acknowledged order and sends its replacement. The judge asks for the
+-- documents of the case's own orders (zenbridge #2757), the host answers
+-- with those; the track's @stageOf@ reads an order's stage off
 -- them, and a check at @855 sent@ holds one 855 per 850 the moves sent.
 --
 -- One section has an app of its own, one route that echoes its path
@@ -21,7 +22,9 @@
 -- begins. The last is a recorder that waits before each move (zenbridge
 -- #2721), and what a check's record says of the thing it is about: its
 -- name as its track gives it (zenbridge #2918) and the two stages a stage
--- check compared.
+-- check compared. Then what a judge asks (zenbridge #2757): the host's
+-- observing step is handed it, a judge that cannot ask leaves its move
+-- inconclusive, and a check's record says what it was judged from.
 module Main (main) where
 
 import           Control.Concurrent (threadDelay)
@@ -38,7 +41,7 @@ import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import           Data.Text (Text)
 import qualified Data.Text as T
-import           Data.Typeable (Proxy (..), gcast)
+import           Data.Typeable (Proxy (..), cast, gcast)
 import           System.Exit (exitFailure)
 import qualified Test.QuickCheck as QC
 import           System.Timeout (timeout)
@@ -106,10 +109,20 @@ receiveNew pf@Platform {orderCount, stallAt, heavy} token = do
   receive pf p "00"
   pure p
 
+-- | What the scenario's judge asks the host to read (zenbridge #2757): the
+-- documents of these POs, the case's own orders'. It also carries the
+-- things the move made or picked, as the engine gave them to the judge.
+data Asked = Asked {pos :: Set.Set Text, touched :: Set.Set ThingId}
+  deriving (Show, Eq)
+
+-- | The host observes what it is asked: the documents of the POs asked,
+-- and no other case's, however many the platform holds.
 host :: Platform -> MoveHost '[]
 host Platform {docs, settles, atSettle} = defMoveHost
   { settle = \_ _ -> liftIO atSettle >> pure (if settles then Right () else Left "the platform is still busy")
-  , observe = \_ -> liftIO (Right . SomeObservation <$> readIORef docs)
+  , observe = \_ (SomeAsk a) -> case cast a of
+      Just Asked {pos} -> liftIO (Right . SomeObservation . filter (\Doc {po} -> Set.member po pos) <$> readIORef docs)
+      Nothing -> pure (Left "the host was asked something it does not read")
   , hostChecks = const []
   }
 
@@ -136,7 +149,10 @@ count k p ds = length [ () | Doc {kind, po} <- ds, kind == k, po == p ]
 
 judge :: Judge
 judge = Judge
-  { stageOf = M.singleton "orders" $ StageOf $ \lkp ds t -> do
+  { asks = \lkp Judged {prediction = p, touched = moved} -> (\ps -> Asked {pos = Set.fromList ps, touched = moved}) <$> traverse (poOf lkp) (predictedThings p)
+  , stageReads = M.singleton "orders" ["sent", "acknowledged"]
+  , checkReads = M.fromList [("one-855-per-850", ["acknowledged"]), ("an 850 per move", ["sent"]), ("no stray 999", ["strays"])]
+  , stageOf = M.singleton "orders" $ StageOf $ \lkp ds t -> do
       p <- poOf lkp t
       let sent = count "850" p ds
       pure (if sent > 0 && count "855" p ds == sent then "855 sent" else "850 arrives")
@@ -275,6 +291,7 @@ main = do
     , steppedRuns
     , chosenPlays
     , namedChecks
+    , askedReads
     ]
   unless (and (concat results)) exitFailure
 
@@ -623,7 +640,7 @@ handedRun traced = do
   let
     keeping = defMoveHost
       { settle = \mv _ -> liftIO (modifyIORef' toSettle (mv :)) >> pure (Right ())
-      , observe = \mv -> liftIO (modifyIORef' toObserve (mv :)) >> pure (Right (SomeObservation ()))
+      , observe = \mv _ -> liftIO (modifyIORef' toObserve (mv :)) >> pure (Right (SomeObservation ()))
       }
     echoModel :: WebApiGlobalStateModel () NoXState '[EchoApp]
     echoModel = WebApiGlobalStateModel
@@ -1385,13 +1402,120 @@ namedChecks = do
 
 -- | 'send850', judged by a property whose track names nothing.
 unnamed850 :: forall s. Platform -> DL (St s) ()
-unnamed850 pf = move Move
+unnamed850 = judged850 (noNames judge)
+  where
+    noNames :: Judge -> Judge
+    noNames Judge {asks, stageOf, atStage, afterMove, always, stageReads, checkReads} =
+      Judge {asks, stageOf, nameOf = M.empty, atStage, afterMove, always, stageReads, checkReads}
+
+-- | 'send850', judged by the judge given.
+judged850 :: forall s. Judge -> Platform -> DL (St s) ()
+judged850 j pf = move Move
   { name = "send850", info = info "send850", picked = [], makes = [("orders", "850 arrives")]
   , body = do
       token <- freshM "po"
       pv <- sendStep pf "send850" (receiveNew pf) token
       pure MoveBody {values = [SomeVal pv], labels = Set.empty, uses = Set.empty}
-  , tracks = M.singleton "orders" orders, judge = noNames judge, budget = 1 }
-  where
-    noNames :: Judge -> Judge
-    noNames Judge {stageOf, atStage, afterMove, always} = Judge {stageOf, nameOf = M.empty, atStage, afterMove, always}
+  , tracks = M.singleton "orders" orders, judge = j, budget = 1 }
+
+-- | zenbridge #2757: a judge says what it needs read, and the host's
+-- observing step is handed that.
+--
+-- The scenario's judge asks for the documents of the case's own orders, by
+-- their POs. The platform keeps every case's documents, as a real one
+-- does. So at each move the host is handed the POs of that case alone, it
+-- answers with their documents, and what the checks read does not grow
+-- with what the platform holds. The ask is made after the move ran: an
+-- order the move itself made is in it.
+--
+-- A judge that cannot say what it needs (a value it could not work out, or
+-- an exception) leaves the move inconclusive, saying why: the host is not
+-- asked and no check runs, as when nothing can be observed.
+--
+-- A check's record says what the check was judged from: a stage check its
+-- track's reads; a check about a thing its track's and its own, each once;
+-- a check across things its own.
+askedReads :: IO [Bool]
+askedReads = do
+  putStrLn "what a judge asks, handed to the host's observing step:"
+  pf@Platform {docs} <- newPlatform False True
+  handed <- newIORef []
+  let
+    h0@MoveHost {observe = answer} = host pf
+    keeping = h0
+      { observe = \mv@MovePlayed {name} ask -> do
+          r <- answer mv ask
+          liftIO $ do
+            held <- length <$> readIORef docs
+            let asked = case ask of SomeAsk a -> cast a :: Maybe Asked
+                answered = case r of
+                  Right (SomeObservation o) -> length <$> (cast o :: Maybe [Doc])
+                  Left _ -> Nothing
+            modifyIORef' handed ((name, asked, answered, held) :)
+          pure r }
+  (out, handedOver) <- collecting
+  (res, RunTrace {cases}) <- runHost keeping (Just out) pf 1 30
+  evs <- handedOver
+  seen <- reverse <$> readIORef handed
+  let
+    asked' = [ a | (_, Just a, _, _) <- seen ]
+    sizes = [ Set.size pos | Asked {pos} <- asked' ]
+    -- a making move's ask names the order it made: as many POs as the case has things, the made one among them
+    madeInAsk = [ Set.size touched == 1 | ("send850", Just Asked {touched}, _, _) <- seen ]
+    answeredAndHeld = [ (n, held) | (_, _, Just n, held) <- seen ]
+    lastHeld = if null answeredAndHeld then 0 else snd (last answeredAndHeld)
+    readsOf nm = nub [ restsOn | StepEnded (Generated _) StepRecord {kind = KindSettle, checks} <- evs, CheckRecord {check = c, restsOn} <- checks, c == nm ]
+    -- the most orders one case made: its making moves
+    mostMade = maximum (0 : [ length (filter (== "orders.partner.send850") ms) | CaseSummary {moves = ms} <- cases ])
+  -- a judge that cannot say what it needs: by a reason, and by an exception
+  let
+    refusing :: (LookUp -> Judged -> Either Text Asked) -> Judge
+    refusing why = case judge of
+      Judge {stageOf, nameOf, atStage, afterMove, always, stageReads, checkReads} ->
+        Judge {asks = why, stageOf, nameOf, atStage, afterMove, always, stageReads, checkReads}
+    cannot :: LookUp -> Judged -> Either Text Asked
+    cannot _ _ = Left "an order's PO is not known"
+    throws :: LookUp -> Judged -> Either Text Asked
+    throws _ _ = error "the ask could not be worked out"
+    unasked j = do
+      p <- newPlatform False True
+      observed <- newIORef (0 :: Int)
+      let h1@MoveHost {observe = answer1} = host p
+          counting = h1 {observe = \mv ask -> liftIO (modifyIORef' observed (+ 1)) >> answer1 mv ask}
+      (outU, handedU) <- collecting
+      recU <- newRecorderTo outU "toy" "orders" []
+      r <- reify (modelOf counting) $ \(ps :: Proxy s) ->
+        QC.quickCheckWithResult QC.stdArgs {QC.maxSuccess = 5, QC.chatty = False, QC.replay = Just (mkQCGen 7, 0), QC.maxDiscardRatio = 3}
+          (propDLTraced recU ps (runWebApis emptyApp) (anyMoves 6 [(1, judged850 @s j p)]))
+      RunTrace {cases = cs} <- readRunTrace recU
+      evsU <- handedU
+      n <- readIORef observed
+      pure
+        ( r
+        , [ w | CaseSummary {outcome = Inconclusive, why = Just w} <- cs ]
+        , [ () | CaseSummary {outcome = Failed} <- cs ]
+        , [ checks | StepEnded _ StepRecord {kind = KindSettle, checks} <- evsU ]
+        , n )
+  (resC, whysC, failedC, checksC, observedC) <- unasked (refusing cannot)
+  (resT, whysT, failedT, checksT, observedT) <- unasked (refusing throws)
+  sequence
+    [ check "the property passes" (QC.isSuccess res)
+    , check "every case passed" (all (\CaseSummary {outcome} -> outcome == Passed) cases)
+    , check ("every move's observing step was handed the judge's ask: " <> show (length asked') <> " of " <> show (length seen)) (not (null seen) && length asked' == length seen)
+    , check ("an ask names the case's own orders, never more than one case made: " <> show (if null sizes then 0 else maximum sizes) <> " of " <> show mostMade)
+        (not (null sizes) && minimum sizes == 1 && maximum sizes == mostMade)
+    , check ("the ask is made after the move ran: the order a move made is in it: " <> show (length madeInAsk)) (not (null madeInAsk) && and madeInAsk)
+    , check ("the host answers with the asked orders' documents, not all the platform holds: at most " <> show (if null answeredAndHeld then 0 else maximum (map fst answeredAndHeld)) <> " of " <> show lastHeld)
+        (not (null answeredAndHeld) && all (\(n, held) -> n <= held) answeredAndHeld && maximum (map fst answeredAndHeld) * 4 < lastHeld)
+    , check ("a stage check's record says its track's reads: " <> show (readsOf "stage")) (readsOf "stage" == [["sent", "acknowledged"]])
+    , check ("a check about a thing: its track's reads and its own, each once: " <> show (readsOf "one-855-per-850")) (readsOf "one-855-per-850" == [["sent", "acknowledged"]])
+    , check ("a check across things: its own: " <> show (readsOf "an 850 per move", readsOf "no stray 999")) (readsOf "an 850 per move" == [["sent"]] && readsOf "no stray 999" == [["strays"]])
+    , check "a judge that cannot say what it needs: the property does not fail" (case resC of QC.Failure {} -> False; _ -> True)
+    , check ("its moves are inconclusive, saying why: " <> show (take 1 whysC))
+        (not (null whysC) && null failedC && all (== "nothing could be observed: what the checks read could not be asked: an order's PO is not known") whysC)
+    , check ("the host is not asked, and no check runs: " <> show observedC) (observedC == 0 && not (null checksC) && all null checksC)
+    , check "a judge whose ask throws: the property does not fail" (case resT of QC.Failure {} -> False; _ -> True)
+    , check ("its moves are inconclusive, the exception as the reason: " <> show (take 1 whysT))
+        (not (null whysT) && null failedT && all (\w -> "what the checks read could not be asked: " `T.isInfixOf` w && "the ask could not be worked out" `T.isInfixOf` w) whysT)
+    , check ("the host is not asked then either: " <> show observedT) (observedT == 0 && all null checksT)
+    ]

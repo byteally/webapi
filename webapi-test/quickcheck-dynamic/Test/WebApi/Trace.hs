@@ -209,6 +209,10 @@ data CheckRecord = CheckRecord
     -- ^ and what it found: a stage check's is the stage the thing was
     -- observed at. Both are given whether or not they agree, and neither
     -- on a check that compares nothing or whose value could not be read
+  , restsOn :: [Text]
+    -- ^ what a scenario's check was judged from (zenbridge #2757): each
+    -- read it rests on, by the name the layer above the engine gives it.
+    -- None for a check that reads nothing, and for a step's own checks
   }
   deriving (Eq, Show)
 
@@ -217,7 +221,7 @@ data CheckRecord = CheckRecord
 plainCheck :: Text -> Either Text () -> CheckRecord
 plainCheck check r = CheckRecord
   { check, held = either (const False) (const True) r, why = either Just (const Nothing) r
-  , subject = Nothing, name = Nothing, expected = Nothing, observed = Nothing }
+  , subject = Nothing, name = Nothing, expected = Nothing, observed = Nothing, restsOn = [] }
 
 -- | Something a host noted about a move (zenbridge #2715): a fact that
 -- explains what happened and changes no outcome. The engine names no
@@ -529,7 +533,7 @@ instance ToJSON AnswerRecord where
 instance ToJSON CheckRecord where
   toJSON CheckRecord {..} = object
     [ "check" .= check, "held" .= held, "why" .= why, "subject" .= subject
-    , "name" .= name, "expected" .= expected, "observed" .= observed ]
+    , "name" .= name, "expected" .= expected, "observed" .= observed, "reads" .= restsOn ]
 
 instance ToJSON Evidence where
   toJSON Evidence {..} = object ["kind" .= kind, "what" .= what, "detail" .= detail]

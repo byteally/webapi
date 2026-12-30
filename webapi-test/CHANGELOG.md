@@ -1,5 +1,42 @@
 # Revision history for webapi-test
 
+## 0.11.0.0 -- 2026-12-30 (zenbridge #2757: a judge says what it needs read)
+
+**Breaking** for a host and for whoever builds a `Judge`
+(`Test.WebApi.Prediction`). Nothing about how a case is drawn, kept or
+replayed changes.
+
+Before, a move's observing step was handed the move and nothing else, so a
+host observed everything it could and each check picked its own part out
+of that. A check about one order then walked every row the host had read,
+for every order, after every move.
+
+* **A judge says what it needs read** (`Judge`'s new field `asks`). It is
+  called once for every move, after the move has run, with the move as it
+  is about to be judged (`Judged`): its name, the case's things as they
+  stand, and those the move made or picked. Its answer is of a type the
+  layer above the engine chooses; the engine carries it and does not open
+  it.
+* **The observing step is handed it** (`MoveHost.observe` takes a
+  `SomeAsk` after the move). The host reads for the case's own things and
+  answers with the observation the judge's checks read, as before.
+  * `noJudge` asks `()`. `defMoveHost` observes `()` whatever it is asked.
+* **A judge that cannot say what it needs leaves its move inconclusive.**
+  `asks` answering `Left`, or throwing, is a reason and not a failure: the
+  host is not asked, no check runs, and the move reads "nothing could be
+  observed: what the checks read could not be asked: …", as a move does
+  when the host cannot observe.
+* **A check's record says what it was judged from** (`CheckRecord`'s new
+  field `restsOn`, written as `reads` in a trace's JSON). The judge names
+  what each track's stage rests on (`stageReads`) and what each check
+  rests on (`checkReads`), in the layer above's own words. A stage check
+  carries its track's; a check about a thing its track's and its own, each
+  once; a check across things its own. A step's own checks carry none.
+
+To port a host: `observe = \mv -> …` becomes `observe = \mv ask -> …`. To
+port a judge: add `asks`, `stageReads` and `checkReads`
+(`asks = \_ _ -> Right ()` and two empty maps keep it as it was).
+
 ## 0.10.0.0 -- 2026-12-10 (zenbridge #2920: a play decided a move at a time)
 
 On 0.9.0.0's step loop. Nothing a run that plays its cases whole does

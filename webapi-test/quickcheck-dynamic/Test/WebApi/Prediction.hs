@@ -39,6 +39,8 @@ module Test.WebApi.Prediction
   , NameOf (..)
   , ThingCheck (..)
   , PredictionCheck (..)
+  , Judged (..)
+  , SomeAsk (..)
   , SomeObservation (..)
     -- * A move as it was played
   , MovePlayed (..)
@@ -195,9 +197,21 @@ newtype PredictionCheck obs = PredictionCheck (LookUp -> Prediction -> obs -> Ei
 -- predicted one, then the checks at that stage; the checks after the move
 -- for the things it touched; the checks across things. A check about a
 -- thing carries the thing's name, where its track gives one.
+--
+-- A judge says what it needs read before it judges (zenbridge #2757):
+-- 'asks' makes it from the move and the case's things once the move has run, the host's
+-- 'observe' is handed it, and what the host answers is the observation the
+-- checks read. So a check reads what was asked for its own things, and the
+-- host reads no more than the checks need. What an ask is, and what a read
+-- is, are the layer above's: the engine carries both and opens neither.
 data Judge where
-  Judge :: Typeable obs =>
-    { stageOf :: M.Map Text (StageOf obs)
+  Judge :: (Typeable ask, Typeable obs) =>
+    { asks :: LookUp -> Judged -> Either Text ask
+      -- ^ what the judge needs read to judge a move: given the move as it
+      -- is about to be judged ('Judged'). Called once for every move, after
+      -- its values are known. 'Left' says why it could not be made: nothing
+      -- is observed then, and the move is inconclusive
+    , stageOf :: M.Map Text (StageOf obs)
       -- ^ by track; a track with none is not observed
     , nameOf :: M.Map Text NameOf
       -- ^ by track; a track with none names nothing
@@ -206,11 +220,39 @@ data Judge where
     , afterMove :: [(Text, Text, ThingCheck obs)]
       -- ^ name, move
     , always :: [(Text, PredictionCheck obs)]
+    , stageReads :: M.Map Text [Text]
+      -- ^ by track: what its stage rests on, each read by the layer
+      -- above's own name for it. A check's record carries them
+      -- ('CheckRecord'), so a reader of the trace can tell what a check
+      -- was judged from
+    , checkReads :: M.Map Text [Text]
+      -- ^ by a check's name: what that check rests on
     } -> Judge
 
--- | Nothing to judge.
+-- | A move as its judge is asked about it (zenbridge #2757): what the
+-- checks are about to be run on. The checks at a stage run for every thing
+-- at that stage; the checks after a move run for the things that move made
+-- or picked, so a judge can ask for those alone.
+data Judged = Judged
+  { move :: Text
+    -- ^ the move's name
+  , prediction :: Prediction
+    -- ^ the case's things as they stand after the move
+  , touched :: Set.Set ThingId
+    -- ^ those of them the move made or picked
+  }
+
+-- | Nothing to judge, and nothing to ask.
 noJudge :: Judge
-noJudge = Judge {stageOf = M.empty @Text @(StageOf ()), nameOf = M.empty, atStage = [], afterMove = [], always = []}
+noJudge = Judge
+  { asks = \_ _ -> Right (), stageOf = M.empty @Text @(StageOf ()), nameOf = M.empty, atStage = [], afterMove = [], always = []
+  , stageReads = M.empty, checkReads = M.empty }
+
+-- | What a property's judge asks the host to read for a move, whatever its
+-- type (zenbridge #2757). The host casts it to the type the layer above
+-- makes; a judge that asks nothing asks @()@.
+data SomeAsk where
+  SomeAsk :: Typeable a => a -> SomeAsk
 
 -- | What the host observed, whatever its type.
 data SomeObservation where
@@ -291,6 +333,11 @@ answeredAs MoveStep {value = Answered a} = cast a
 -- Each call about a move is handed the move as it was played, the same
 -- value each time.
 --
+-- The observing step is also handed what the property's judge asks for the
+-- move ('Judge', its @asks@; zenbridge #2757). It is made from the case's
+-- things, so the host reads for those things and no more, and its answer
+-- is the observation the judge's checks read.
+--
 -- A move is inconclusive at one of two moments. /Before its checks:/ it
 -- did not settle, or nothing could be observed ('settle' or 'observe'
 -- answers 'Left'); no check runs. /After them:/ every check held and the
@@ -300,8 +347,9 @@ data MoveHost apps = MoveHost
   { settle :: MovePlayed -> Int -> WebApiSessions apps (Either Text ())
     -- ^ 'Left' says why it did not settle within the budget (seconds):
     -- the move is inconclusive
-  , observe :: MovePlayed -> WebApiSessions apps (Either Text SomeObservation)
-    -- ^ 'Left': nothing could be observed, and the move is inconclusive
+  , observe :: MovePlayed -> SomeAsk -> WebApiSessions apps (Either Text SomeObservation)
+    -- ^ given the move and what the judge asks for it. 'Left': nothing
+    -- could be observed, and the move is inconclusive
   , hostChecks :: SomeObservation -> [(Text, Either Text ())]
   , verdict :: MovePlayed -> SomeObservation -> [CheckRecord] -> WebApiSessions apps MoveVerdict
     -- ^ the host's word once the checks have run, given the move, what was
@@ -321,7 +369,7 @@ data MoveHost apps = MoveHost
 defMoveHost :: MoveHost apps
 defMoveHost = MoveHost
   { settle = \_ _ -> pure (Right ())
-  , observe = \_ -> pure (Right (SomeObservation ()))
+  , observe = \_ _ -> pure (Right (SomeObservation ()))
   , hostChecks = const []
   , verdict = \_ _ _ -> pure noVerdict
   , caseBegins = pure ()
