@@ -286,6 +286,7 @@ main = do
     , hostWord
     , evidenceRuns
     , caseBeginsRuns
+    , beforeMoveRuns
     , walkParity
     , steppedCases
     , steppedRuns
@@ -865,6 +866,57 @@ caseBeginsRuns = do
     , check "before the case's first step" (betweenPlays beganS)
     , check ("and for every narrowing try: " <> show (length beganB, closes evsB, length narrowing)) (length beganB == closes evsB && not (null narrowing) && betweenPlays beganB)
     , check ("and for a regression case replayed: " <> show (length beganR)) (length beganR == 1)
+    ]
+
+-- | The host is told before every move what the case ran outside a move
+-- since its last one (zenbridge #2919): a case's setup before its first
+-- move, and nothing between two moves that follow each other.
+beforeMoveRuns :: IO [Bool]
+beforeMoveRuns = do
+  putStrLn "a host told, before a move, what the case ran outside one:"
+  pf <- newPlatform False True
+  -- a case's begin (Nothing), then each telling: the move, the steps handed, and the begin steps recorded by then
+  told <- newIORef []
+  (out, handedOver) <- collecting
+  let
+    begun = (\es -> length [ () | StepEnded _ StepRecord {kind = KindBegin} <- es ]) <$> handedOver
+    telling = (host pf)
+      { caseBegins = liftIO (modifyIORef' told (Nothing :))
+      , beforeMove = \MoveAhead {name, outside} -> liftIO $ do
+          k <- begun
+          modifyIORef' told (Just (name, [ (kind, operation) | MoveStep {kind, operation} <- outside ], k) :)
+      }
+    -- a setup of two steps outside a move, then the moves
+    setUpThen :: forall s. DL (St s) ()
+    setUpThen = do
+      depot <- freshM "depot"
+      _ <- sendStep pf "openDepot" pure depot
+      scenario pf 1
+    setUp = [(KindFresh, "fresh depot"), (KindGlue, "openDepot")]
+    -- the tellings of each case, oldest first: a case's begin starts a group
+    casesOf = foldr (\t acc -> case (t, acc) of
+                       (Nothing, _) -> [] : acc
+                       (Just x, c : cs) -> (x : c) : cs
+                       (Just x, []) -> [[x]]) [[]]
+  rec <- newRecorderTo out "toy" "orders" ["rush"]
+  res <- reify (modelOf telling) $ \(ps :: Proxy s) ->
+    QC.quickCheckWithResult QC.stdArgs {QC.maxSuccess = 30, QC.chatty = False, QC.replay = Just (mkQCGen 7, 0), QC.maxDiscardRatio = 3}
+      (propDLTraced rec ps (runWebApis emptyApp) (setUpThen @s))
+  evs <- handedOver
+  tellings <- reverse <$> readIORef told
+  let
+    byCase = filter (not . null) (casesOf tellings)
+    firsts = [ steps | (_, steps, _) : _ <- byCase ]
+    laters = [ steps | _ : rest <- byCase, (_, steps, _) <- rest ]
+    begins = length [ () | StepEnded _ StepRecord {kind = KindBegin} <- evs ]
+    all' = [ x | Just x <- tellings ]
+  sequence
+    [ check "the property passes" (QC.isSuccess res)
+    , check ("once for every move: " <> show (length all', begins)) (length all' == begins && begins > 0)
+    , check "before the move's begin step" (and (zipWith (\(_, _, k) i -> k == i) all' [0 :: Int ..]))
+    , check ("a case's first move is told the setup's steps, in the order they ran: " <> show (take 1 firsts)) (not (null firsts) && all (== setUp) firsts)
+    , check ("and a move that follows another is told none: " <> show (length laters)) (not (null laters) && all null laters)
+    , check "by the move's name" (all (\(nm, _, _) -> nm `elem` ["send850", "replace850"]) all')
     ]
 
 

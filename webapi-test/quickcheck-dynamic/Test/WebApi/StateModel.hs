@@ -26,6 +26,7 @@ module Test.WebApi.StateModel
   , MoveVerdict (..)
   , noVerdict
   , MovePlayed (..)
+  , MoveAhead (..)
   , MoveStep (..)
   , Sent (..)
   , Answered (..)
@@ -203,7 +204,7 @@ import qualified GHC.Base as Unsafe (Any)
 import Data.Reflection
 import Data.Hashable
 import Data.Maybe (fromMaybe)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import GHC.Generics (Rep)
 import Data.Bifunctor
 import Control.Monad.IO.Class
@@ -946,6 +947,10 @@ data WebApiSessionsCxt = WebApiSessionsCxt
   , lastSent :: IORef (Maybe Sent)
     -- ^ the request of the call being performed, as it went out: a call
     -- leaves it here, and the step put on the open move takes it
+  , outsideMove :: IORef [MoveStep]
+    -- ^ the steps the case ran outside a move since its last move settled
+    -- (or since it began), newest first, for the host ('MoveAhead'): a
+    -- move's begin step hands them over and empties it
   }
 
 -- | A case's context: its steps recorded into the recorder as they run,
@@ -954,7 +959,8 @@ newWebApiSessionsCxt :: Maybe Recorder -> IO WebApiSessionsCxt
 newWebApiSessionsCxt traceRecorder = do
   openMove <- newIORef Nothing
   lastSent <- newIORef Nothing
-  pure WebApiSessionsCxt {traceRecorder, openMove, lastSent}
+  outsideMove <- newIORef []
+  pure WebApiSessionsCxt {traceRecorder, openMove, lastSent, outsideMove}
 
 instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
          , RunModel xstate IO
@@ -984,10 +990,11 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
           liftIO (throwIO MoveInconclusive {move = name, why})
     _ -> do
       res <- performIt
-      ReaderT $ \WebApiSessionsCxt {traceRecorder, openMove, lastSent} ->
-        -- a step of a move's body is put on the move, for its host: with
+      ReaderT $ \WebApiSessionsCxt {traceRecorder, openMove, lastSent, outsideMove} ->
+        -- a step of a move's body is put on the move, for its host, and
+        -- one outside a move with what the next move's host is told: with
         -- the step's record when there is a recorder, in the one action
-        let noted = noteMoveStep openMove lastSent act res
+        let noted = noteMoveStep openMove outsideMove lastSent act res
         in maybe (liftIO noted) (\rec -> recordPerformed rec st act lkp res noted) traceRecorder
       pure res
     where
@@ -1068,10 +1075,16 @@ instance ( Reifies s (WebApiGlobalStateModel c xstate apps)
         MkWebApiAction (XAction xact) -> ReaderT $ \_ -> do
           res <- liftIO $ perform xActionState xact lkp
           pure $ first (XActionError . AnyXActionError) res
-        -- a move's own allocation budget starts here ("Test.WebApi.Budget"),
-        -- and so do the steps its host is handed
-        MkWebApiAction (MoveBegin {}) -> ReaderT $ \WebApiSessionsCxt {openMove} ->
-          liftIO (moveBegins >> writeIORef openMove (Just [])) >> pure (Right ())
+        -- the host is told first what the case ran outside a move since
+        -- its last one (zenbridge #2919): what it waits for there is not
+        -- the move's. Then the move's own allocation budget starts
+        -- ("Test.WebApi.Budget"), and so do the steps its host is handed
+        MkWebApiAction (MoveBegin name info) -> ReaderT $ \WebApiSessionsCxt {openMove, outsideMove} -> do
+          let WebApiGlobalStateModel {appMoveHost = MoveHost {beforeMove}} = reflect (Proxy @s)
+          outside <- liftIO (atomicModifyIORef' outsideMove (\steps -> ([], reverse steps)))
+          beforeMove MoveAhead {name, info, outside}
+          liftIO (moveBegins >> writeIORef openMove (Just []))
+          pure (Right ())
         MkWebApiAction (MoveSettle {}) -> pure (Right ())
 
   postcondition ss@(_, after) (MkWebApiAction act) lkp res = case act of
@@ -1207,33 +1220,35 @@ movePlayed name info openMove = do
   pure MovePlayed {name, info, steps = reverse (fromMaybe [] taken)}
 
 -- | A step that ran, put on the move the case is in when it gave its
--- value (no move open: nothing is kept). A call, an effect step or a
--- fresh value is one of the move's steps; the engine's own (a context
--- switch, a step that only moves the model, the model's extended actions,
--- a move's begin and settle) are not. A call's request is the one it left
--- as it went out.
-noteMoveStep :: StateModel xstate => IORef (Maybe [MoveStep]) -> IORef (Maybe Sent) -> Action (ApiState s c xstate apps) a -> Either ErrorState a -> IO ()
-noteMoveStep openMove lastSent (MkWebApiAction act) res = readIORef openMove >>= \case
-  Nothing -> pure ()
-  Just steps -> case res of
-    Left _ -> pure ()
-    Right x -> case act of
-      SuccessCall {} -> call steps (Answered x)
-      ErrorCall {} -> call steps (Answered x)
-      SomeExceptionCall {} -> call steps (Answered x)
-      FreshValue {} -> writeIORef openMove (Just (moveStep act Nothing (Answered x) : steps))
-      EffectCall {} -> writeIORef openMove (Just (moveStep act Nothing (Answered x) : steps))
-      SetContext {} -> pure ()
-      ClearContext {} -> pure ()
-      ModelOnly {} -> pure ()
-      XAction {} -> pure ()
-      MoveBegin {} -> pure ()
-      MoveSettle {} -> pure ()
+-- value; with no move open, put with the steps the case ran outside a
+-- move, which the next move's host is told ('MoveAhead'). A call, an
+-- effect step or a fresh value is such a step; the engine's own (a
+-- context switch, a step that only moves the model, the model's extended
+-- actions, a move's begin and settle) are not. A call's request is the
+-- one it left as it went out.
+noteMoveStep :: StateModel xstate => IORef (Maybe [MoveStep]) -> IORef [MoveStep] -> IORef (Maybe Sent) -> Action (ApiState s c xstate apps) a -> Either ErrorState a -> IO ()
+noteMoveStep openMove outsideMove lastSent (MkWebApiAction act) res = case res of
+  Left _ -> pure ()
+  Right x -> case act of
+    SuccessCall {} -> call (Answered x)
+    ErrorCall {} -> call (Answered x)
+    SomeExceptionCall {} -> call (Answered x)
+    FreshValue {} -> keep (moveStep act Nothing (Answered x))
+    EffectCall {} -> keep (moveStep act Nothing (Answered x))
+    SetContext {} -> pure ()
+    ClearContext {} -> pure ()
+    ModelOnly {} -> pure ()
+    XAction {} -> pure ()
+    MoveBegin {} -> pure ()
+    MoveSettle {} -> pure ()
   where
-    call steps value = do
+    keep step = readIORef openMove >>= \case
+      Just steps -> writeIORef openMove (Just (step : steps))
+      Nothing -> modifyIORef' outsideMove (step :)
+    call value = do
       sent <- readIORef lastSent
       writeIORef lastSent Nothing
-      writeIORef openMove (Just (moveStep act sent value : steps))
+      keep (moveStep act sent value)
 
 -- | A step as a move's host is handed it: named as its record in the
 -- trace names it ('moveIdentity').

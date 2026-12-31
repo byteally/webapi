@@ -44,6 +44,7 @@ module Test.WebApi.Prediction
   , SomeObservation (..)
     -- * A move as it was played
   , MovePlayed (..)
+  , MoveAhead (..)
   , MoveStep (..)
   , Sent (..)
   , Answered (..)
@@ -280,6 +281,20 @@ data MovePlayed = MovePlayed
     -- a model's extended action), nor any step outside the move
   }
 
+-- | What a host is told before a move begins (zenbridge #2919): the move
+-- that is next, and what the case ran since its last move.
+data MoveAhead = MoveAhead
+  { name :: Text
+  , info :: StepInfo
+  , outside :: [MoveStep]
+    -- ^ every call, every effect step and every fresh value the case ran
+    -- outside a move since its last move settled, or since the case
+    -- began: its setup before its first move, and whatever stands between
+    -- two moves. Oldest first, and empty when the move follows the one
+    -- before it directly. The engine's own steps are not among them, as
+    -- in 'MovePlayed'
+  }
+
 -- | One of a move's own steps, as the engine held it when it ran. Nothing
 -- is rendered, clipped or masked: these are the values themselves, read by
 -- a cast to the types the host knows ('sentAs', 'answeredAs'). A step that
@@ -360,6 +375,15 @@ data MoveHost apps = MoveHost
     -- ^ called once before the first step of every play of a case: a
     -- generated case, a narrowing try, a regression case replayed. A host
     -- that scopes what it reads to the case takes its mark here
+  , beforeMove :: MoveAhead -> WebApiSessions apps ()
+    -- ^ called before every move's begin step, with the steps the case
+    -- ran outside a move since its last move settled, or since it began
+    -- ('MoveAhead'). No settle follows a step outside a move, so a case's
+    -- setup may still have work on its way when its first move begins. A
+    -- host waits here until that work has ended: the move then starts
+    -- from a state that does not depend on how fast the setup's work
+    -- went. What the host does here is not the move's: the move's
+    -- allocation budget starts after it
   }
 
 -- | A host whose moves settle at once, that observes nothing and has
@@ -373,6 +397,7 @@ defMoveHost = MoveHost
   , hostChecks = const []
   , verdict = \_ _ _ -> pure noVerdict
   , caseBegins = pure ()
+  , beforeMove = \_ -> pure ()
   }
 
 -- | The host's word on a move once its checks have run (zenbridge #2715).

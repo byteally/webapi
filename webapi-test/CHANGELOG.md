@@ -1,5 +1,34 @@
 # Revision history for webapi-test
 
+## 0.12.0.0 -- 2026-12-31 (zenbridge #2919: a host is told, before a move, what the case ran outside one)
+
+**Breaking** only for a host written with the `MoveHost` constructor: it
+has one more field. A host built from `defMoveHost` compiles as it did and
+behaves as it did. Nothing about how a case is drawn, kept or replayed
+changes, and a trace reads as before.
+
+A move ends with a settle step, where its host waits for what the move
+caused. A step outside a move has no such step. So a case's setup (a
+seed, a reset) could still have work on its way when the case's first
+move began, and whether that work met the move depended on how fast it
+went.
+
+* **The host is told before every move's begin step** (`MoveHost`'s new
+  field `beforeMove`). It is handed a `MoveAhead`: the move that is next
+  (its name, where it was written), and every call, effect step and fresh
+  value the case ran outside a move since its last move settled, or since
+  the case began. They are in the order they ran, as the same `MoveStep`
+  a move's own steps are handed as. The list is empty when the move
+  follows the one before it directly.
+  * A host that has something to wait for waits there. The engine does
+    not look at what the host does: a host that cannot go on stops its
+    run by its own means, as it does in `caseBegins`.
+  * It is called in every play of a case: a generated case, a narrowing
+    try, a regression case replayed, a case played one step at a time.
+  * What the host does there is not the move's: the move's allocation
+    budget starts after it. Its time is the begin step's.
+* `defMoveHost` does nothing there.
+
 ## 0.11.0.0 -- 2026-12-30 (zenbridge #2757: a judge says what it needs read)
 
 **Breaking** for a host and for whoever builds a `Judge`
